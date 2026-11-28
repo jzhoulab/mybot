@@ -35,6 +35,21 @@ class RareWordTest(unittest.TestCase):
             self.assertNotIn("claude:figure", refs)
 
 
+class MaintainerEchoTest(unittest.TestCase):
+    def test_a_session_testing_mybot_does_not_outrank_the_work_it_quotes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            index = TrajectoryChunkIndex(db_path=str(Path(tmp) / "i.sqlite3"), model_name="unused",
+                                         source_names=["codex"], max_files_per_tool=5)
+            add_chunk(index, "claude:work", 0, "Figure", "USER: Tailfin Epifin overview figure script")
+            add_chunk(index, "claude:maint", 0, "Search", "USER: Tailfin Epifin overview figure script")
+            with index._connect() as conn:
+                conn.execute("UPDATE trajectory_chunks SET cwd = ?, text = text || ' run mybot trajectory-search' "
+                             "WHERE source_ref = 'claude:maint'", (trajectory_index.MYBOT_REPO_DIR,))
+            hits = index.search(query="Tailfin Epifin overview figure", mode="exact", limit=5)
+            scores = {hit["source_ref"]: hit["score"] for hit in hits}
+            self.assertLess(scores["claude:maint"], scores["claude:work"] * 0.5)
+
+
 class OwnConversationTest(unittest.TestCase):
     def test_the_askers_own_conversation_is_left_out(self) -> None:
         from app.server import ChatHandler

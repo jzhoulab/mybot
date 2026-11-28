@@ -97,6 +97,14 @@ def _chunk_body(text: str) -> str:
     return rest[space + 1:] if space >= 0 else ""
 
 
+# A search-feedback report quotes the failed query word for word, so the
+# chunks holding it (the report, the maintainer reading it, the `mybot report`
+# call) would top that search forever. They sink further than other echoes.
+FEEDBACK_ECHO_MARKERS = ("mybot search feedback", "search feedback for mybot", "mybot report -q")
+# Sessions working on mybot itself run other people's queries to test search;
+# for a query that isn't about mybot, their echoes sink the same way.
+MYBOT_REPO_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
 
 SELF_ECHO_QUERY_EXEMPT_RE = re.compile(
     r"\b(mybot|bot|chatbot|memory|memories|retrieval|retrieve\w*|trajector\w*|"
@@ -1162,8 +1170,11 @@ class TrajectoryChunkIndex:
             score *= 0.8
         if not SELF_ECHO_QUERY_EXEMPT_RE.search(intent_query or query or ""):
             body_lower = _chunk_body(str(row["text"] or "")).lower()
-            if any(marker in body_lower for marker in SELF_ECHO_MARKERS):
-                score *= 0.35
+            if any(marker in body_lower for marker in FEEDBACK_ECHO_MARKERS):
+                score *= 0.1
+            elif any(marker in body_lower for marker in SELF_ECHO_MARKERS):
+                in_mybot_repo = str(row["cwd"] or "").startswith(MYBOT_REPO_DIR)
+                score *= 0.1 if in_mybot_repo else 0.35
         score *= generated_session_penalty(title=str(row["title"] or ""), cwd=str(row["cwd"] or ""))
         if now is not None:
             score += self._recency_bonus(
