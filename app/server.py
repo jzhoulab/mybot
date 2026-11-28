@@ -5490,13 +5490,18 @@ class ChatHandler(BaseHTTPRequestHandler):
             )
             return
 
+        # The asking agent's own conversation holds its query verbatim and
+        # would top every search it makes; its client names it to leave out.
+        exclude_refs = {
+            normalize_text(str(ref), 200) for ref in (body.get("exclude_refs") or [])[:4] if str(ref or "").strip()
+        }
         trace: list[dict[str, Any]] = []
         matches = self.server.state.trajectory_agentic_search(
             query=query,
             actor_id=actor_id,
             memory_scope=memory_scope,
             target_user_id=target_user_id,
-            limit=limit,
+            limit=limit + (4 if exclude_refs else 0),
             seed_sources=None,
             trace=trace if coerce_bool(body.get("return_trace"), False) else None,
             context=normalize_text(str(body.get("context") or ""), 1200),
@@ -5504,14 +5509,24 @@ class ChatHandler(BaseHTTPRequestHandler):
             before=before,
             source_filter=source_filter,
         )
+        excluded = [match for match in matches if match.get("source_ref") in exclude_refs]
+        matches = [match for match in matches if match.get("source_ref") not in exclude_refs][:limit]
         if compact:
             matches = [compact_trajectory_match(match) for match in matches]
         response = {"ok": True, "mode": "agentic_candidate", "matches": matches}
         # Typed-prompt matches ride along: they survive transcript deletion and
         # pin work to a day + session even when no chunk matched.
-        response["prompt_history"] = self.server.state.prompt_history_hits(
-            query, viewer_id=actor_id, limit=8, after=after, before=before, source_name=source_filter
-        )
+        response["prompt_history"] = [
+            hit for hit in self.server.state.prompt_history_hits(
+                query, viewer_id=actor_id, limit=8, after=after, before=before, source_name=source_filter
+            )
+            if hit.get("source_ref") not in exclude_refs
+        ]
+        if excluded:
+            response["excluded_own_session"] = {
+                "source_ref": excluded[0]["source_ref"], "hits": len(excluded),
+                "note": "your own conversation matched and was left out; pass --include-self to keep it",
+            }
         if after or before or source_filter:
             response["filters"] = {
                 key: value

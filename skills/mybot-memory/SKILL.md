@@ -29,6 +29,10 @@ Hybrid lexical + semantic search over sessions. Each hit reports `source_ref`,
 `event_end`, and `chunk_id` — the coordinates for a follow-up windowed read.
 `--after/--before` filter by date; `--source` restricts to one tool. The same
 filters also work inside the query (`source:claude after:2026-11-25`).
+Your own conversation is left out (it holds your query word for word);
+`excluded_own_session` says when it matched, and `--include-self` keeps it.
+Name the distinctive things you are after (model, file, sample, gene names): a
+word few sessions use counts for more than the common words around it.
 
 ```
 mybot memory-search -q "<query>" [--limit N]

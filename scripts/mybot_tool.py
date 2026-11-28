@@ -452,6 +452,8 @@ def main() -> int:
     trajectory_search.add_argument("--after", default="", help="Only sessions updated on/after this ISO date (YYYY-MM-DD)")
     trajectory_search.add_argument("--before", default="", help="Only sessions updated on/before this ISO date (YYYY-MM-DD)")
     trajectory_search.add_argument("--source", default="", help="Restrict to one source: codex, claude or antigravity")
+    trajectory_search.add_argument("--include-self", action="store_true",
+                                   help="Keep hits from your own conversation (left out by default: it holds your query)")
 
     trajectory_read = subparsers.add_parser("trajectory-read", help="Read focused evidence from a trajectory")
     trajectory_read.add_argument("--source-ref", required=True)
@@ -516,6 +518,9 @@ def main() -> int:
             payload["before"] = args.before
         if args.source:
             payload["source"] = args.source
+        own = reporter_identity()["conversation"]
+        if own and not args.include_self:
+            payload["exclude_refs"] = [own]
         call_and_print(args, "/trajectory/search", payload)
         return 0
 

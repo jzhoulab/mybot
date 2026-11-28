@@ -181,6 +181,39 @@ def stable_hash(*parts: str) -> str:
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
 
+# A query word found in at most this many chunks names something specific (a
+# model, a sample, a file) and outweighs the common words around it.
+RARE_TOKEN_MAX_CHUNKS = 200
+RARE_TOKEN_BONUS = 60.0
+
+
+def rare_query_tokens(conn: sqlite3.Connection, tokens: list[str]) -> set[str]:
+    """The query's words that occur in few chunks (but at least one). Counted
+    with a capped FTS lookup, so a common word costs no more than a rare one."""
+    rare: set[str] = set()
+    for token in dict.fromkeys(tokens):
+        if len(token) < 4 or not token.isalnum():
+            continue
+        try:
+            (count,) = conn.execute(
+                "SELECT count(*) FROM (SELECT rowid FROM trajectory_chunks_fts "
+                "WHERE trajectory_chunks_fts MATCH ? LIMIT ?)",
+                (f'"{token}"', RARE_TOKEN_MAX_CHUNKS + 1),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            continue
+        if 0 < count <= RARE_TOKEN_MAX_CHUNKS:
+            rare.add(token)
+    return rare
+
+
+def rare_match_is_strong_enough(tokens: list[str], matched: set[str], rare: set[str]) -> bool:
+    """A chunk holding a rare query word counts even when the query's common
+    words are missing, as long as it matches two words (or the query has no
+    more to match)."""
+    return bool(matched & rare) and (len(matched) >= 2 or len(set(tokens)) <= 2)
+
+
 def fts_query(text: str) -> str:
     tokens = []
     expanded = query_tokens(focus_query(text) or text)
@@ -1352,9 +1385,10 @@ class TrajectoryChunkIndex:
                     scores[rowid] = max(scores.get(rowid, 0.0), score)
                     rows_by_id[rowid] = row
 
+            rare = rare_query_tokens(conn, tokens)
             anchor_tokens = [
                 token for token in tokens
-                if len(token) >= 8 and token not in broad_anchor_tokens
+                if (len(token) >= 8 or token in rare) and token not in broad_anchor_tokens
             ][:8]
             for token in anchor_tokens:
                 # Bias toward the most RECENT mentions of the anchor entity (a
@@ -1570,31 +1604,39 @@ class TrajectoryChunkIndex:
 
             match_query = fts_query(query)
             if match_query:
-                try:
-                    rows = conn.execute(
-                        """
-                        SELECT rowid, bm25(trajectory_chunks_fts) AS rank, text
-                        FROM trajectory_chunks_fts
-                        WHERE trajectory_chunks_fts MATCH ?
-                        ORDER BY rank
-                        LIMIT ?
-                        """,
-                        (match_query, limit),
-                    ).fetchall()
-                    tokens = query_tokens(query)
+                tokens = query_tokens(query)
+                rare = rare_query_tokens(conn, tokens)
+                # The rare words get their own lookup, so the chunks holding
+                # them are candidates even when common words fill the OR query.
+                lookups = [match_query]
+                if rare:
+                    lookups.append(" OR ".join(f'"{token}"' for token in sorted(rare)))
+                for lookup in lookups:
+                    try:
+                        rows = conn.execute(
+                            """
+                            SELECT rowid, bm25(trajectory_chunks_fts) AS rank, text
+                            FROM trajectory_chunks_fts
+                            WHERE trajectory_chunks_fts MATCH ?
+                            ORDER BY rank
+                            LIMIT ?
+                            """,
+                            (lookup, limit),
+                        ).fetchall()
+                    except sqlite3.OperationalError:
+                        continue
                     for row in rows:
                         bm25_score = 50.0 / (1.0 + abs(float(row["rank"])))
                         token_list = text_tokens(str(row["text"] or ""))
                         matched = set(tokens) & set(token_list)
-                        if not token_match_is_strong_enough(tokens, matched):
+                        if not (token_match_is_strong_enough(tokens, matched)
+                                or rare_match_is_strong_enough(tokens, matched, rare)):
                             continue
                         distinct = len(matched)
-                        token_score = float(distinct * distinct * 3)
+                        token_score = float(distinct * distinct * 3) + RARE_TOKEN_BONUS * len(matched & rare)
                         near_score = proximity_score(token_list, tokens)
                         score = bm25_score + token_score + near_score
                         scores[row["rowid"]] = max(scores.get(row["rowid"], 0.0), score)
-                except sqlite3.OperationalError:
-                    pass
         return sorted(scores.items(), key=lambda item: item[1], reverse=True)[:limit]
 
     def _vector_scores(
