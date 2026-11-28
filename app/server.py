@@ -3319,7 +3319,10 @@ class AppState:
         after: str = "",
         before: str = "",
         source_filter: str = "",
+        exclude_refs: set[str] | frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
+        """`exclude_refs`: the asking agent's own conversation, which holds
+        the query verbatim; it seeds neither refinements nor the planner."""
         search_started = time.monotonic()
         if trace is not None:
             trace = _TimedTrace(trace, search_started)
@@ -3355,6 +3358,27 @@ class AppState:
         )
         for match in initial:
             merge_trajectory_source(combined_by_ref, match, query=query, channel="initial")
+        # A word few sessions use (a model, sample or file name) is what the
+        # query is about: sessions without any of them rank lower and don't
+        # seed refinements, which would otherwise chase their titles.
+        try:
+            rare_refs = self.trajectory_chunk_index.rare_word_sessions(query)
+        except sqlite3.Error:
+            rare_refs = set()
+
+        def ranked(limit_to: int) -> list[dict[str, Any]]:
+            # The asker's own conversation stays in; the handler leaves it out
+            # of the reply and says so.
+            kept = list(combined_by_ref.values())
+            if rare_refs:
+                kept = [item if trajectory_source_ref(item) in rare_refs
+                        else {**item, "match_score": raw_match_score(item) * 0.35} for item in kept]
+            return sort_trajectory_sources(kept, query=query, limit=limit_to)
+
+        def refinement_seeds(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            own_left_out = [item for item in candidates if trajectory_source_ref(item) not in exclude_refs]
+            on_topic = [item for item in own_left_out if not rare_refs or trajectory_source_ref(item) in rare_refs]
+            return on_topic or own_left_out
 
         needs_iteration = self.trajectory_search_needs_iteration(query, initial)
         use_local_fallback = likely_trajectory_question(query) and (not status_query or not initial)
@@ -3387,7 +3411,7 @@ class AppState:
 
         prior_queries = [query]
         if needs_iteration:
-            variants = self.trajectory_refinement_queries(query=query, candidates=initial)
+            variants = self.trajectory_refinement_queries(query=query, candidates=refinement_seeds(initial))
             prior_queries = list(dict.fromkeys(prior_queries + variants))
             if discovered is not None:
                 discovered.extend(variants)
@@ -3416,11 +3440,7 @@ class AppState:
 
         # LLM-driven planner: when heuristics still leave results weak, ask the
         # model for precise queries and iterate until satisfying or budget spent.
-        current = sort_trajectory_sources(
-            list(combined_by_ref.values()),
-            query=query,
-            limit=max(limit * 2, self.config.trajectory_search_limit, 8),
-        )
+        current = ranked(max(limit * 2, self.config.trajectory_search_limit, 8))
         if self.config.trajectory_query_planner:
             rounds = 0
             max_rounds = max(0, self.config.trajectory_query_planner_max_rounds)
@@ -3441,7 +3461,7 @@ class AppState:
                 planned = self.plan_trajectory_queries(
                     query=query,
                     context=context,
-                    candidates=current,
+                    candidates=refinement_seeds(current),
                     prior_queries=prior_queries,
                     attempt=rounds + 1,
                 )
@@ -3482,11 +3502,7 @@ class AppState:
                         merge_trajectory_source(
                             combined_by_ref, match, query=query, channel=f"planner:{rounds + 1}"
                         )
-                current = sort_trajectory_sources(
-                    list(combined_by_ref.values()),
-                    query=query,
-                    limit=max(limit * 2, self.config.trajectory_search_limit, 8),
-                )
+                current = ranked(max(limit * 2, self.config.trajectory_search_limit, 8))
                 after_top = trajectory_rank_score(current[0], query=query) if current else 0.0
                 rounds += 1
                 # Stop early if a round barely moved the needle — the planner has
@@ -3496,7 +3512,7 @@ class AppState:
                 # Subsequent rounds continue only while results are still weak.
                 engage = self.trajectory_search_needs_iteration(query, current)
 
-        results = sort_trajectory_sources(list(combined_by_ref.values()), query=query, limit=limit)
+        results = ranked(limit)
         return self.strip_private_trajectory_payloads(results, actor_id)
 
     @staticmethod
@@ -5508,6 +5524,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             after=after,
             before=before,
             source_filter=source_filter,
+            exclude_refs=exclude_refs,
         )
         excluded = [match for match in matches if match.get("source_ref") in exclude_refs]
         matches = [match for match in matches if match.get("source_ref") not in exclude_refs][:limit]

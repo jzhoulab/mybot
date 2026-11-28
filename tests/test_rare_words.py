@@ -34,6 +34,10 @@ class RareWordTest(unittest.TestCase):
                 refs = [hit["source_ref"] for hit in index.search(query=query, mode="exact", limit=10)]
             self.assertNotIn("claude:figure", refs)
 
+            with patch.object(trajectory_index, "RARE_TOKEN_MAX_CHUNKS", 2):
+                self.assertEqual(index.rare_word_sessions(query), {"claude:figure"})
+                self.assertEqual(index.rare_word_sessions("compact models figure"), set())
+
 
 class MaintainerEchoTest(unittest.TestCase):
     def test_a_session_testing_mybot_does_not_outrank_the_work_it_quotes(self) -> None:

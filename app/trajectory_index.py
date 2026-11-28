@@ -1582,6 +1582,20 @@ class TrajectoryChunkIndex:
         except sqlite3.OperationalError:
             return []
 
+    def rare_word_sessions(self, query: str) -> set[str]:
+        """The sessions holding any of the query's rare words; empty when the
+        query has none. Few by definition (each word is in few chunks)."""
+        with self._connect() as conn:
+            rare = rare_query_tokens(conn, query_tokens(query))
+            if not rare:
+                return set()
+            rows = conn.execute(
+                "SELECT DISTINCT source_ref FROM trajectory_chunks WHERE id IN "
+                "(SELECT rowid FROM trajectory_chunks_fts WHERE trajectory_chunks_fts MATCH ?)",
+                (" OR ".join(f'"{token}"' for token in sorted(rare)),),
+            ).fetchall()
+        return {str(row[0]) for row in rows}
+
     def _exact_scores(self, query: str, *, limit: int) -> list[tuple[int, float]]:
         focused = focus_query(query)
         literal = focused.lower()
