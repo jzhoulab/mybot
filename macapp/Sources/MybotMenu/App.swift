@@ -1475,6 +1475,8 @@ struct AskView: View {
     @ObservedObject var model: AppModel
     @State private var input = ""
     @FocusState private var focused: Bool
+    @State private var pasteMonitor: Any?
+    @State private var dropTargeted = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1487,8 +1489,39 @@ struct AskView: View {
             Divider().opacity(0.3)
             inputBar   // at the bottom, per chatbot convention
         }
-        .onAppear { focused = true; model.loadChatThreads(); takeDraft() }
+        .onAppear { focused = true; model.loadChatThreads(); takeDraft(); watchPaste() }
+        .onDisappear { if let m = pasteMonitor { NSEvent.removeMonitor(m); pasteMonitor = nil } }
         .onChange(of: model.askDraft) { takeDraft() }
+        // Files or images dropped anywhere on the chat attach to the next question.
+        .onDrop(of: [.fileURL, .image], isTargeted: $dropTargeted) { providers in
+            Attachments.load(providers) { model.attach($0) }
+            return true
+        }
+        .overlay {
+            if dropTargeted {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Palette.accent, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                    .background(Palette.accent.opacity(0.06))
+                    .overlay(Label("Drop to attach", systemImage: "paperclip")
+                        .font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.accent))
+                    .padding(6).allowsHitTesting(false)
+            }
+        }
+    }
+
+    /// ⌘V in the composer: files copied in Finder, or an image with no text
+    /// (a screenshot, Copy Image), attach instead of pasting; text pastes as
+    /// usual. A text field never sees the image, so this catches the key first.
+    private func watchPaste() {
+        guard pasteMonitor == nil else { return }
+        pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                  event.charactersIgnoringModifiers?.lowercased() == "v",
+                  focused,
+                  let files = Attachments.from(pasteboard: .general) else { return event }
+            model.attach(files)
+            return nil
+        }
     }
 
     private func takeDraft() {
@@ -1665,10 +1698,32 @@ struct AskView: View {
     }
 
     private var inputBar: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if !model.pendingAttachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(model.pendingAttachments) { file in
+                            AttachmentChip(attachment: file) {
+                                model.pendingAttachments.removeAll { $0 == file }
+                            }
+                        }
+                    }
+                }
+            }
+            inputRow
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.06)))
+        .padding(.horizontal, 12).padding(.vertical, 10)
+    }
+
+    private var inputRow: some View {
         HStack(spacing: 8) {
             Image(systemName: "sparkle.magnifyingglass")
                 .font(.system(size: 12)).foregroundStyle(.secondary)
-            TextField("Search memory — press ⏎ to ask mybot", text: $input)
+            TextField(model.pendingAttachments.isEmpty
+                      ? "Search memory — press ⏎ to ask mybot"
+                      : "Ask about the attached files — press ⏎ to send", text: $input)
                 .textFieldStyle(.plain)
                 .font(.system(size: 12.5))
                 .focused($focused)
@@ -1677,6 +1732,13 @@ struct AskView: View {
                     model.ask(input)
                     input = ""
                 }
+            Button {
+                Attachments.choose { model.attach($0) }
+            } label: {
+                Image(systemName: "paperclip").font(.system(size: 11, weight: .semibold))
+            }
+            .buttonStyle(.plain).foregroundStyle(.secondary)
+            .help("Attach files — or drop them here, or paste a screenshot with ⌘V")
             if !model.chat.isEmpty {
                 Button {
                     model.newChat()
@@ -1687,16 +1749,13 @@ struct AskView: View {
                 .help("New chat")
             }
         }
-        .padding(.horizontal, 10).padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.06)))
-        .padding(.horizontal, 12).padding(.vertical, 10)
     }
 
     private var emptyHint: some View {
         VStack(spacing: 6) {
             Image(systemName: "sparkle.magnifyingglass")
                 .font(.system(size: 22)).foregroundStyle(.secondary.opacity(0.6))
-            Text("Type to search your trajectory memory.\nPress ⏎ to ask mybot a question.")
+            Text("Type to search your trajectory memory.\nPress ⏎ to ask mybot a question.\nDrop files or paste a screenshot to ask about them.")
                 .font(.system(size: 11.5)).foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
         }
@@ -1811,8 +1870,12 @@ struct ChatBubble: View {
         case "user":
             // The one saturated element in the chat: the bunny icon's own
             // gradient, so "you talking to mybot" carries the brand.
-            Text(msg.text)
-                .font(.system(size: 12)).textSelection(.enabled)
+            VStack(alignment: .trailing, spacing: 6) {
+                if !msg.text.isEmpty {
+                    Text(msg.text).font(.system(size: 12)).textSelection(.enabled)
+                }
+                ForEach(msg.attachments) { AttachmentChip(attachment: $0, onDark: true) }
+            }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 11).padding(.vertical, 8)
                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -2218,6 +2281,10 @@ enum UIExporter {
                                          seconds: 0.31, results: 3, tokens: 480),
                         ]),
             ]
+            askModel.pendingAttachments = [
+                ChatAttachment(path: NSHomeDirectory() + "/.mybot/attachments/pasted-20260706-101500.png"),
+                ChatAttachment(path: "/Users/you/Code/payments-api/results/load-sweep.csv"),
+            ]
             askModel.searchHits = [
                 SearchHit(ref: "codex:0199aaa", source: "codex", title: "Fix retry backoff regression",
                           cwd: "/Users/you/Code/payments-api",
@@ -2234,6 +2301,8 @@ enum UIExporter {
             // ScrollView contents don't render offline — render the ask pieces directly
             write(VStack(alignment: .leading, spacing: 10) {
                 ForEach(askModel.chat) { msg in ChatBubble(msg: msg, startExpanded: true) }
+                ChatBubble(msg: ChatMsg(role: "user", text: "why does this plot dip at 3 workers?",
+                                        attachments: askModel.pendingAttachments))
                 ChatBubble(msg: ChatMsg(role: "assistant",
                     text: "You mostly worked on the worker retry path", streaming: true))
                 HStack(spacing: 7) { ProgressView().controlSize(.small)

@@ -726,15 +726,25 @@ final class AppModel: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.22, execute: work)
     }
 
+    /// Files waiting in the composer for the next question. Kept here, not in
+    /// the view, so they survive the menu closing (a file picker can close it).
+    @Published var pendingAttachments: [ChatAttachment] = []
+
+    func attach(_ files: [ChatAttachment]) {
+        for file in files where !pendingAttachments.contains(file) { pendingAttachments.append(file) }
+    }
+
     func ask(_ question: String) {
         let q = question.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty, !chatPending else { return }
-        var sent = q
+        let files = pendingAttachments
+        guard !q.isEmpty || !files.isEmpty, !chatPending else { return }
+        pendingAttachments = []
+        var sent = Attachments.compose(q, files)
         if let ctx = discussContext, ctx.key == activeThreadKey {
-            if chat.isEmpty { sent = "\(ctx.text)\n\n---\n\n\(q)" }
+            if chat.isEmpty { sent = "\(ctx.text)\n\n---\n\n\(sent)" }
             discussContext = nil
         }
-        chat.append(ChatMsg(role: "user", text: q))
+        chat.append(ChatMsg(role: "user", text: q, attachments: files))
         chat.append(ChatMsg(role: "assistant", text: "", streaming: true))
         chatPending = true
         chatActivity = "Thinking…"

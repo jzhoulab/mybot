@@ -269,7 +269,7 @@ struct ChatClient {
         MybotHTTP.session.dataTask(with: request) { data, _, _ in
             let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             let raw = (obj?["history"] as? [[String: Any]]) ?? []
-            let msgs: [ChatMsg] = raw.compactMap { m in
+            let msgs: [ChatMsg] = raw.compactMap { m -> ChatMsg? in
                 let role = (m["role"] as? String) ?? ""
                 guard role == "user" || role == "assistant" else { return nil }
                 var text = (m["content"] as? String) ?? ""
@@ -283,7 +283,10 @@ struct ChatClient {
                     "sources": meta["sources"] ?? [],
                     "retrieval_budget": meta["retrieval_budget"] ?? [],
                 ])
-                return ChatMsg(role: role, text: text,
+                // A question's files come back as chips, not as the path list.
+                let parts: (text: String, attachments: [ChatAttachment]) =
+                    role == "user" ? Attachments.split(text) : (text, [])
+                return ChatMsg(role: role, text: parts.text, attachments: parts.attachments,
                                sources: reply.sources, toolCalls: reply.toolCalls)
             }
             DispatchQueue.main.async { completion(msgs) }

@@ -105,6 +105,7 @@ struct ChatMsg: Identifiable, Hashable {
     let id = UUID()
     let role: String   // "user" | "assistant" | "error"
     var text: String
+    var attachments: [ChatAttachment] = []   // files sent with a question
     var sources: [ChatSource] = []
     var toolCalls: [ChatToolCall] = []
     var liveSteps: [LiveStep] = []
