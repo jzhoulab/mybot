@@ -240,9 +240,16 @@ class ChatbotApi:
                 raw = response.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"Chat API HTTP {exc.code}: {body}") from exc
+            # The server's error is one sentence meant for the asker; the
+            # rest of the body (and any CLI dump) belongs in the log only.
+            try:
+                error = str(json.loads(body).get("error") or "")
+            except (ValueError, AttributeError):
+                error = ""
+            raise RuntimeError(error or f"Chat API HTTP {exc.code}: {body[:300]}") from exc
         except urllib.error.URLError as exc:
-            raise RuntimeError(f"Chat API connection failed: {exc}") from exc
+            log.warning("chat server unreachable: %s", exc)
+            raise RuntimeError("mybot's server isn't reachable right now. Please try again in a minute.") from exc
 
         try:
             parsed = json.loads(raw)
@@ -1156,7 +1163,7 @@ class DiscordBridgeClient(discord.Client):
             )
             try:
                 await self._send_chat_error(
-                    target, f"Sorry — I couldn't answer that ({exc}). Please try again."
+                    target, f"Sorry — I couldn't answer that. {exc}"
                 )
             except Exception:
                 log.exception("failed to deliver error reply to Discord")

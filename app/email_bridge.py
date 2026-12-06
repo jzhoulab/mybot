@@ -377,8 +377,12 @@ class EmailBridge:
             with urllib.request.urlopen(request, timeout=3600) as response:
                 result = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:300]
-            return f"(mybot couldn't answer this one: {exc.code} {detail})"
+            body = exc.read().decode("utf-8", "replace")
+            try:
+                detail = str(json.loads(body).get("error") or "")
+            except (ValueError, AttributeError):
+                detail = ""
+            return f"(mybot couldn't answer this one: {detail or f'{exc.code} {body[:300]}'})"
         except (urllib.error.URLError, OSError) as exc:
             return f"(mybot couldn't answer this one: {exc})"
         return str(result.get("text") or result.get("answer") or "(empty answer)")

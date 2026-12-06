@@ -179,9 +179,16 @@ class ChatbotApi:
                 parsed = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"Chat API HTTP {exc.code}: {body}") from exc
+            # The server's error is one sentence meant for the asker; the
+            # rest of the body (and any CLI dump) belongs in the log only.
+            try:
+                error = str(json.loads(body).get("error") or "")
+            except (ValueError, AttributeError):
+                error = ""
+            raise RuntimeError(error or f"Chat API HTTP {exc.code}: {body[:300]}") from exc
         except urllib.error.URLError as exc:
-            raise RuntimeError(f"Chat API connection failed: {exc}") from exc
+            log.warning("chat server unreachable: %s", exc)
+            raise RuntimeError("mybot's server isn't reachable right now. Please try again in a minute.") from exc
         if not isinstance(parsed, dict):
             raise RuntimeError("Chat API returned a non-object payload")
         if not parsed.get("ok", False):
@@ -619,7 +626,7 @@ def build_bridge() -> tuple[App, SlackBridge, str]:
         except Exception as exc:
             slow.cancel()
             log.exception("chat failed for user=%s", user_id)
-            reply(say, f"Sorry — I couldn't answer that ({exc}). Please try again.", thread_ts=reply_thread)
+            reply(say, f"Sorry — I couldn't answer that. {exc}", thread_ts=reply_thread)
 
     @app.event("reaction_added")
     def on_reaction(event, client, logger):  # noqa: ANN001

@@ -1295,9 +1295,16 @@ class ProviderClient:
 
         proc = subprocess.run(cmd, input=message, capture_output=True, text=True, env=env, cwd=claude_cwd)
         if proc.returncode != 0:
+            # The CLI's own reason ("Failed to authenticate: …") is the
+            # `result` of a long JSON blob; lead with it.
+            try:
+                reason = str(json.loads(proc.stdout).get("result") or "")
+            except (json.JSONDecodeError, AttributeError):
+                reason = ""
             stderr = normalize_text(proc.stderr, 1500)
             stdout = normalize_text(proc.stdout, 1500)
-            raise RuntimeError(f"Claude CLI failed (exit {proc.returncode}). stderr={stderr} stdout={stdout}")
+            raise RuntimeError(f"Claude CLI failed (exit {proc.returncode}). {normalize_text(reason, 500)} "
+                               f"stderr={stderr} stdout={stdout}")
 
         text = ""
         raw: Any = None
@@ -1901,6 +1908,45 @@ def forget_antigravity_conversation(conversation_id: str, home: Path | None = No
     for path in (root / "conversations" / f"{conversation_id}.db", root / "presence" / f"{conversation_id}.lock"):
         path.unlink(missing_ok=True)
     shutil.rmtree(root / "brain" / conversation_id, ignore_errors=True)
+
+
+ENGINE_AUTH_MARKERS = ("failed to authenticate", "oauth session expired", "not logged in", "please run /login",
+                       "invalid api key", "authentication_error", "invalid_grant")
+ENGINE_USAGE_MARKERS = ("usage limit", "out of usage", "individual quota reached", "quota exceeded",
+                        "credit balance is too low", "rate_limit_error")
+
+
+def engine_failure_kind(detail: str) -> str:
+    """Why an answer engine failed: 'auth' (its login expired), 'usage' (out
+    of quota), or 'other'."""
+    low = detail.lower()
+    if any(marker in low for marker in ENGINE_AUTH_MARKERS):
+        return "auth"
+    if any(marker in low for marker in ENGINE_USAGE_MARKERS):
+        return "usage"
+    return "other"
+
+
+def engine_failure_message(detail: str, *, for_owner: bool, owner: str = "") -> str:
+    """What the asker reads when the engine fails: one plain sentence, never
+    the CLI's JSON dump (which went to a whole Slack channel once). The
+    owner, who can fix it, is told how; the full detail stays in the log."""
+    kind = engine_failure_kind(detail)
+    owner = owner or "its owner"
+    if kind == "auth":
+        if for_owner and detail.startswith("Claude CLI"):
+            account = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
+            account = account.replace(str(Path.home()), "~", 1)
+            return (f"mybot's Claude login ({account}) has expired. Sign it back in "
+                    f"(`CLAUDE_CONFIG_DIR={account} claude`, then /login) and ask again.")
+        if for_owner:
+            return "mybot's answer engine is signed out. Sign it back in and ask again."
+        return f"mybot's answer engine is signed out, so it can't answer until {owner} signs it back in."
+    if kind == "usage":
+        return "mybot's answer engine has hit its usage limit for now. Please try again later."
+    if for_owner:
+        return f"mybot's answer engine failed: {normalize_text(detail, 300)}"
+    return "mybot's answer engine failed on this one. Please try again."
 
 
 def answered_by(provider_result: dict[str, Any], configured_backend: str) -> str:
@@ -5271,7 +5317,8 @@ class ChatHandler(BaseHTTPRequestHandler):
             )
         except RuntimeError as exc:
             log.warning("chat provider failed user=%s: %s", ctx["user"], exc)
-            self.respond_json(502, {"ok": False, "error": str(exc)})
+            self.respond_json(502, {"ok": False, "error": self._engine_failure_text(ctx, exc),
+                                    "error_kind": engine_failure_kind(str(exc))})
             return
         retrieval_budgets = self.server.state.read_retrieval_budget_log(ctx["retrieval_budget_log_path"])
         answer = append_retrieval_budget_summary(provider_result["text"], retrieval_budgets)
@@ -5279,6 +5326,11 @@ class ChatHandler(BaseHTTPRequestHandler):
                  ctx["user"], ctx["session_key"], len(answer), time.time() - started)
         payload = self._chat_persist(body, ctx, provider_result, answer, retrieval_budgets)
         self.respond_json(200, payload)
+
+    def _engine_failure_text(self, ctx: dict[str, Any], exc: Exception) -> str:
+        state = self.server.state
+        return engine_failure_message(str(exc), for_owner=state.actor_is_owner(ctx["actor_id"]),
+                                      owner=state.owner_name())
 
     def handle_chat_stream(self, body: dict[str, Any]) -> None:
         """Server-Sent Events variant: streams tool activity + answer text as the
@@ -5317,7 +5369,8 @@ class ChatHandler(BaseHTTPRequestHandler):
         except RuntimeError as exc:
             log.warning("chat stream provider failed user=%s: %s", ctx["user"], exc)
             try:
-                emit({"kind": "error", "error": str(exc)})
+                emit({"kind": "error", "error": self._engine_failure_text(ctx, exc),
+                      "error_kind": engine_failure_kind(str(exc))})
             except _ClientGone:
                 pass
             return
