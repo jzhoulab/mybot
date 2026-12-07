@@ -25,6 +25,7 @@ except ImportError as exc:  # pragma: no cover - import guard for runtime only
 
 from app import feedback as fb
 from app import pulse_figures, relay_protocol
+from app.followups import STATE_DIR, FollowUps, follow_up_note
 from app.api_auth import authorize
 from app.logging_setup import get_logger
 
@@ -398,6 +399,8 @@ class DiscordBridgeClient(discord.Client):
         self.team_channel_ids: set[int] = set()
         self.blocked_bot_ids: set[int] = set()
         self.relay_limiter = relay_protocol.RateLimiter()
+        # Questions whose answer failed, asked again until one lands (app/followups.py).
+        self.follow_ups = FollowUps(STATE_DIR / "followups-discord.json")
         # Which bot messages answered which chat, and who owes a note after a 👎.
         self.answers = fb.AnswerLedger()
         self.pending_feedback = fb.PendingFeedback()
@@ -668,6 +671,7 @@ class DiscordBridgeClient(discord.Client):
 
     async def setup_hook(self) -> None:
         self.loop.create_task(self._outbox_loop())
+        self.loop.create_task(self._follow_up_loop())
         # Off for a test sibling sharing this server (scripts/run_test_sibling_bridge.sh).
         if env_bool("MYBOT_TEAM_CHANNEL", True):
             self.loop.create_task(self._sync_loop())
@@ -1156,14 +1160,21 @@ class DiscordBridgeClient(discord.Client):
                 response = await self._call_chat(target, combined_message)
             text = response.get("text") or "(empty response)"
             await self._send_chat_response(target, text)
+            self.follow_ups.drop(self._follow_up_key(target))
             log.info("chat reply sent: user=%s reply_chars=%d", target.user_key, len(text))
         except Exception as exc:  # never leave a message silently unanswered
             log.exception(
                 "chat request failed: user=%s session=%s", target.user_key, target.session_key
             )
+            later = ""
+            where = self._follow_up_where(target)
+            if where:
+                self.follow_ups.add(self._follow_up_key(target),
+                                    {"ask": self._chat_kwargs(target, combined_message), **where})
+                later = " I'll follow up here once I can."
             try:
                 await self._send_chat_error(
-                    target, f"Sorry — I couldn't answer that. {exc}"
+                    target, f"Sorry — I couldn't answer that. {exc}{later}"
                 )
             except Exception:
                 log.exception("failed to deliver error reply to Discord")
@@ -1173,7 +1184,11 @@ class DiscordBridgeClient(discord.Client):
             )
 
     async def _call_chat(self, target: "PendingChatRequest", combined_message: str) -> dict[str, Any]:
-        return await self.api.chat(
+        return await self.api.chat(**self._chat_kwargs(target, combined_message))
+
+    @staticmethod
+    def _chat_kwargs(target: "PendingChatRequest", combined_message: str) -> dict[str, Any]:
+        return dict(
             actor_id=target.actor_id,
             user_key=target.user_key,
             session_key=target.session_key,
@@ -1186,6 +1201,62 @@ class DiscordBridgeClient(discord.Client):
             channel_label=target.channel_label,
             feedback=target.feedback,
         )
+
+    # -- following up on failed answers -------------------------------------
+
+    @staticmethod
+    def _follow_up_key(target: "PendingChatRequest") -> str:
+        channel = target.discord_message.channel.id if target.discord_message is not None else (
+            target.interaction.channel_id if target.interaction is not None else "")
+        return f"{channel}:{target.session_key}"
+
+    @staticmethod
+    def _follow_up_where(target: "PendingChatRequest") -> dict[str, Any] | None:
+        """Where a late answer goes: the channel, the message it answers, who asked."""
+        if target.discord_message is not None:
+            m = target.discord_message
+            return {"channel_id": m.channel.id, "message_id": m.id, "user_id": m.author.id,
+                    "is_dm": isinstance(m.channel, discord.DMChannel)}
+        if target.interaction is not None and target.interaction.channel_id:
+            i = target.interaction
+            return {"channel_id": i.channel_id, "message_id": None, "user_id": i.user.id,
+                    "is_dm": i.guild_id is None}
+        return None
+
+    async def _follow_up_loop(self) -> None:
+        """Ask again the questions whose answer failed; post each answer where
+        it was asked, replying to the question and mentioning the asker."""
+        await self.wait_until_ready()
+        while not self.is_closed():
+            await asyncio.sleep(60)
+            try:
+                for key, item in self.follow_ups.due():
+                    if item.get("expired"):
+                        log.warning("gave up following up %s after a day", key)
+                        continue
+                    try:
+                        result = await self.api.chat(**item["ask"])
+                    except Exception as exc:
+                        log.info("follow-up %s still failing: %s", key, exc)
+                        self.follow_ups.failed_again(key)
+                        continue
+                    channel = self.get_channel(int(item["channel_id"])) or await self.fetch_channel(int(item["channel_id"]))
+                    mention = "" if item.get("is_dm") else f"<@{item.get('user_id')}>"
+                    text = follow_up_note(mention) + relay_protocol.neutralize(str(result.get("text") or "(empty response)"))
+                    reference = (discord.MessageReference(message_id=int(item["message_id"]), channel_id=channel.id,
+                                                          fail_if_not_exists=False)
+                                 if item.get("message_id") else None)
+                    # Only the asker is pinged, nobody else a reply might name.
+                    ping = discord.AllowedMentions(users=[discord.Object(id=int(item["user_id"]))], everyone=False, roles=False)
+                    for index, chunk in enumerate(split_for_discord(text)):
+                        kwargs: dict[str, Any] = {"allowed_mentions": ping}
+                        if reference is not None and index == 0:
+                            kwargs["reference"] = reference
+                        await channel.send(chunk, **kwargs)
+                    self.follow_ups.drop(key)
+                    log.info("followed up %s", key)
+            except Exception as exc:  # keep the loop alive
+                log.warning("follow-up loop: %s", exc)
         if len(requests) > 1:
             await self._acknowledge_folded_interactions(
                 requests[:-1],

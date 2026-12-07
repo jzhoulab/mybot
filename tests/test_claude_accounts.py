@@ -1,6 +1,7 @@
 """mybot moves its Claude runs to another signed-in account with room when
 the one in use has expired or hit its limit — as hop does for sessions."""
 import json
+import logging
 import sys
 import tempfile
 import unittest
@@ -8,8 +9,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app import claude_accounts  # noqa: E402
 from app.claude_accounts import ClaudeAccounts, NoClaudeAccount, Reading  # noqa: E402
 from app.server import ProviderClient, engine_failure_kind, engine_failure_message  # noqa: E402
+
+# The module logs to mybot.server, whose handler writes logs/server.log: keep
+# these made-up accounts out of the real log.
+claude_accounts.log = logging.getLogger("tests.claude_accounts")
+claude_accounts.log.addHandler(logging.NullHandler())
+claude_accounts.log.propagate = False
 
 EXPIRED = "Claude CLI failed (exit 1). Failed to authenticate: OAuth session expired and could not be refreshed"
 LIMIT = "Claude CLI failed (exit 1). You've hit your usage limit · resets 3pm"

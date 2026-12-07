@@ -33,6 +33,7 @@ except ImportError as exc:  # pragma: no cover - import guard for runtime only
 
 from app import feedback as fb
 from app import relay_protocol
+from app.followups import STATE_DIR, FollowUps, follow_up_note
 from app.api_auth import authorize
 from app.logging_setup import get_logger
 
@@ -468,6 +469,7 @@ def build_bridge() -> tuple[App, SlackBridge, str]:
         group_sessions=env_bool("SLACK_GROUP_SESSIONS", True),
     )
     app = App(token=bot_token)
+    bridge.follow_ups = FollowUps(STATE_DIR / "followups-slack.json")
 
     def reply(say, text: str, *, thread_ts: str | None) -> None:
         for chunk in split_for_slack(text):
@@ -611,8 +613,12 @@ def build_bridge() -> tuple[App, SlackBridge, str]:
         slow = threading.Timer(60, mark_slow)
         slow.daemon = True
         slow.start()
+        # A failed answer is asked again later and posted here (app/followups.py);
+        # an answer that lands in this thread cancels that.
+        follow_key = f"{channel_id}:{reply_thread or 'dm'}"
+        ask: dict[str, Any] | None = None
         try:
-            result = api.chat(
+            ask = dict(
                 actor_id=actor_id, user_key=user_key, session_key=session_key, message=text,
                 display_name=display,
                 channel_kind="dm" if is_dm else "group",
@@ -620,13 +626,19 @@ def build_bridge() -> tuple[App, SlackBridge, str]:
                 thread_context="" if is_dm else conversation_context(client, bridge, event),
                 feedback="down" if feedback_on is not None else "",
             )
+            result = api.chat(**ask)
             slow.cancel()
+            bridge.follow_ups.drop(follow_key)
             result["text"] = to_slack_mrkdwn(str(result.get("text") or ""))
             reply(say, relay_protocol.neutralize(result.get("text") or "(empty response)"), thread_ts=reply_thread)
         except Exception as exc:
             slow.cancel()
             log.exception("chat failed for user=%s", user_id)
-            reply(say, f"Sorry — I couldn't answer that. {exc}", thread_ts=reply_thread)
+            if ask is not None:
+                bridge.follow_ups.add(follow_key, {"ask": ask, "channel_id": channel_id, "is_dm": is_dm,
+                                                  "thread_ts": reply_thread, "user_id": user_id})
+            later = " I'll follow up here once I can." if ask is not None else ""
+            reply(say, f"Sorry — I couldn't answer that. {exc}{later}", thread_ts=reply_thread)
 
     @app.event("reaction_added")
     def on_reaction(event, client, logger):  # noqa: ANN001
@@ -759,6 +771,37 @@ def team_channel_loop(app: App, bridge: SlackBridge) -> None:
         time.sleep(2)
 
 
+def follow_up_loop(app: App, bridge: SlackBridge) -> None:
+    """Ask again the questions whose answer failed; post each answer in the
+    thread it was asked in, mentioning the asker."""
+    while True:
+        time.sleep(60)
+        try:
+            for key, item in bridge.follow_ups.due():
+                if item.get("expired"):
+                    log.warning("gave up following up %s after a day", key)
+                    continue
+                try:
+                    result = bridge.api.chat(**item["ask"])
+                except Exception as exc:
+                    log.info("follow-up %s still failing: %s", key, exc)
+                    bridge.follow_ups.failed_again(key)
+                    continue
+                channel_id = str(item.get("channel_id") or "")
+                is_dm = bool(item.get("is_dm"))
+                if not bridge.channel_available(app.client, channel_id, is_dm):
+                    bridge.follow_ups.drop(key)
+                    continue
+                answer = relay_protocol.neutralize(to_slack_mrkdwn(str(result.get("text") or "(empty response)")))
+                text = follow_up_note("" if is_dm else f"<@{item.get('user_id')}>") + answer
+                for chunk in split_for_slack(text):
+                    app.client.chat_postMessage(channel=channel_id, text=chunk, thread_ts=item.get("thread_ts"))
+                bridge.follow_ups.drop(key)
+                log.info("followed up %s", key)
+        except Exception as exc:
+            log.warning("follow-up loop: %s", exc)
+
+
 def main() -> None:
     app, bridge, app_token = build_bridge()
     auth = app.client.auth_test()
@@ -766,6 +809,7 @@ def main() -> None:
     bridge.team_id = auth.get("team_id") or ""
     log.info("logged in as %s (bot user %s, team %s)", auth.get("user"), bridge.bot_user_id, bridge.team_id)
     threading.Thread(target=team_channel_loop, args=(app, bridge), daemon=True, name="team-channel").start()
+    threading.Thread(target=follow_up_loop, args=(app, bridge), daemon=True, name="follow-ups").start()
     SocketModeHandler(app, app_token).start()
 
 
