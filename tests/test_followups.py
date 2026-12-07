@@ -86,7 +86,8 @@ class SlackLoopTest(unittest.TestCase):
         class Stop(Exception):
             pass
 
-        with mock.patch.object(slack_bridge.time, "sleep", side_effect=[None, Stop()]):
+        with mock.patch.object(slack_bridge.time, "sleep", side_effect=[None, Stop()]), \
+                mock.patch.object(slack_bridge.log, "info"):  # keep it out of logs/slack.log
             with self.assertRaises(Stop):
                 slack_bridge.follow_up_loop(app, bridge)
         self.assertEqual(len(posted), 1)
