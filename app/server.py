@@ -26,9 +26,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app.auth import SyncAuthStore
+from app.claude_accounts import ClaudeAccounts, NoClaudeAccount
 from app.feedback import FEEDBACK_TURN_PREFIX, FeedbackStore, SearchReports, last_exchange
 from app.gui import GUI_HTML, build_gui_state
 from app.api_auth import load_or_create_api_key
@@ -1013,6 +1014,38 @@ class SessionStore:
 class ProviderClient:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
+        # Which Claude login runs mybot's agents; moves to another when it
+        # expires or runs out (app/claude_accounts.py). MYBOT_CLAUDE_ROTATION=0
+        # keeps the one the server started with.
+        self.claude_accounts = ClaudeAccounts(
+            config.claude_command,
+            preferred=os.environ.get("CLAUDE_CONFIG_DIR") or None,
+            enabled=os.environ.get("MYBOT_CLAUDE_ROTATION", "1").strip().lower() not in {"0", "false", "no", "off"},
+        )
+
+    def on_claude_account(self, model: str, run: Callable[[dict[str, str | None]], dict[str, Any]],
+                          *, streamed: Callable[[], bool] = lambda: False) -> dict[str, Any]:
+        """Run one Claude call, moving to the next signed-in account with room
+        when this one's login has expired or it hits a usage limit. A run
+        that already streamed answer text is not repeated."""
+        pool = self.claude_accounts
+        failures: list[tuple[Path, str, Exception]] = []
+        for account in pool.candidates(model):
+            try:
+                result = run(pool.env_for(account))
+            except RuntimeError as exc:
+                kind = engine_failure_kind(str(exc))
+                if kind not in ("auth", "usage") or streamed():
+                    raise
+                pool.report_failure(account, kind, model, str(exc))
+                failures.append((account, kind, exc))
+                continue
+            pool.report_success(account)
+            return result
+        tried = ", ".join(f"{pool.label(a)} ({'signed out' if k == 'auth' else 'usage limit'})"
+                          for a, k, _ in failures) or "none signed in with room left"
+        last = str(failures[-1][2]) if failures else "Claude CLI failed: no claude account is signed in"
+        raise NoClaudeAccount(f"{last} [Claude accounts tried: {tried}]")
 
     @staticmethod
     def _toml_string(value: str) -> str:
@@ -1282,8 +1315,23 @@ class ProviderClient:
         streaming = on_event is not None
         cmd = self.claude_answer_cmd(model=model, effort=effort, system_prompt=system_prompt,
                                      ephemeral=ephemeral, streaming=streaming, owner_mode=owner_mode)
+        if streaming:
+            said = {"text": False}
+            forward = on_event
 
-        env = agent_subprocess_env(tool_env)
+            def on_event(evt: dict[str, Any]) -> None:  # noqa: F811 — notes when answer text went out
+                if evt.get("kind") == "delta":
+                    said["text"] = True
+                forward(evt)
+        return self.on_claude_account(
+            model,
+            lambda account_env: self._run_claude_once(cmd, message, tool_env, account_env, on_event, streaming),
+            streamed=lambda: streaming and said["text"],
+        )
+
+    def _run_claude_once(self, cmd: list[str], message: str, tool_env: dict[str, str] | None,
+                         account_env: dict[str, str | None], on_event: Any, streaming: bool) -> dict[str, Any]:
+        env = with_overrides(agent_subprocess_env(tool_env), account_env)
 
         # Run from the runtime workspace, not the repo: the sandbox implicitly
         # trusts the working directory, and the repo (code, .env, state) must
@@ -1356,7 +1404,12 @@ class ProviderClient:
         allowed.extend(extra_tools or [])
         if allowed:
             cmd.extend(["--allowedTools", *allowed])
-        env = agent_subprocess_env(tool_env)
+        return self.on_claude_account(
+            model, lambda account_env: self._run_claude_task_once(cmd, message, tool_env, account_env, timeout))
+
+    def _run_claude_task_once(self, cmd: list[str], message: str, tool_env: dict[str, str] | None,
+                              account_env: dict[str, str | None], timeout: int) -> dict[str, Any]:
+        env = with_overrides(agent_subprocess_env(tool_env), account_env)
         proc = subprocess.run(
             cmd, input=message, capture_output=True, text=True, env=env,
             cwd=str(Path(self.config.codex_cwd).expanduser()), timeout=timeout,
@@ -1911,8 +1964,8 @@ def forget_antigravity_conversation(conversation_id: str, home: Path | None = No
 
 
 ENGINE_AUTH_MARKERS = ("failed to authenticate", "oauth session expired", "not logged in", "please run /login",
-                       "invalid api key", "authentication_error", "invalid_grant")
-ENGINE_USAGE_MARKERS = ("usage limit", "out of usage", "individual quota reached", "quota exceeded",
+                       "invalid api key", "authentication_error", "invalid_grant", "no claude account is signed in")
+ENGINE_USAGE_MARKERS = ("usage limit", "out of usage", "usage credits", "individual quota reached", "quota exceeded",
                         "credit balance is too low", "rate_limit_error")
 
 
@@ -1933,7 +1986,11 @@ def engine_failure_message(detail: str, *, for_owner: bool, owner: str = "") -> 
     owner, who can fix it, is told how; the full detail stays in the log."""
     kind = engine_failure_kind(detail)
     owner = owner or "its owner"
+    tried = re.search(r"\[Claude accounts tried: ([^\]]*)\]", detail)
     if kind == "auth":
+        if for_owner and tried:
+            return (f"mybot couldn't run Claude on any of your logins ({tried.group(1)}). Sign one back in "
+                    "(`CLAUDE_CONFIG_DIR=<that folder> claude`, then /login) and ask again.")
         if for_owner and detail.startswith("Claude CLI"):
             account = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
             account = account.replace(str(Path.home()), "~", 1)
@@ -1943,6 +2000,8 @@ def engine_failure_message(detail: str, *, for_owner: bool, owner: str = "") -> 
             return "mybot's answer engine is signed out. Sign it back in and ask again."
         return f"mybot's answer engine is signed out, so it can't answer until {owner} signs it back in."
     if kind == "usage":
+        if for_owner and tried:
+            return f"Every Claude login mybot can use is at its usage limit ({tried.group(1)}). Please try again later."
         return "mybot's answer engine has hit its usage limit for now. Please try again later."
     if for_owner:
         return f"mybot's answer engine failed: {normalize_text(detail, 300)}"
@@ -1954,6 +2013,16 @@ def answered_by(provider_result: dict[str, Any], configured_backend: str) -> str
     configured backend (an OpenAI-compatible API reports its API style)."""
     style = str(provider_result.get("provider_style") or "")
     return style if style.endswith("_cli") else configured_backend
+
+
+def with_overrides(env: dict[str, str], overrides: dict[str, str | None]) -> dict[str, str]:
+    """`env` with each override set, or removed where it is None."""
+    for key, value in overrides.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    return env
 
 
 def agent_subprocess_env(tool_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -4737,6 +4806,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                     "semantic_memory_stats": self.server.state.memory_store.get_stats(),
                     "sync_auth_configured": self.server.state.sync_auth.configured(),
                     "index_refresh_paused_on_battery": self.server.state.background_refresh_paused_on_battery,
+                    "claude_account": self.server.state.provider.claude_accounts.status(),
                 },
             )
             return

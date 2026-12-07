@@ -135,16 +135,12 @@ if $SERVICES; then
   curl -fsS --max-time 3 http://127.0.0.1:8788/health 2>/dev/null \
     | python3 -c "import json,sys; h=json.load(sys.stdin); print(f'  server:             healthy ({h.get(\"provider_backend\")}/{h.get(\"active_model\")}), index battery-paused: {h.get(\"index_refresh_paused_on_battery\")}')" \
     || echo "  server:             NOT RESPONDING"
-  # The Claude login teammates' answers run on. The launchers source .env, so
-  # a CLAUDE_CONFIG_DIR there wins; otherwise the server inherits whichever
-  # account the terminal running this deploy is on — and when that login
-  # expires, mybot stops answering (Dec 6 2026).
-  PINNED="$(grep -E '^CLAUDE_CONFIG_DIR=' "$ROOT/.env" 2>/dev/null | tail -1 | cut -d= -f2- || true)"
-  if [[ -n "$PINNED" ]]; then
-    echo "  claude account:     $PINNED (pinned in .env)"
-  else
-    echo "  claude account:     ${CLAUDE_CONFIG_DIR:-$HOME/.claude} (inherited from this terminal; pin it with CLAUDE_CONFIG_DIR=… in .env)"
-  fi
+  # The Claude login mybot's agents run on. It starts on .env's
+  # CLAUDE_CONFIG_DIR, else this terminal's, and moves to another signed-in
+  # account with room when that one expires or runs out (app/claude_accounts.py).
+  curl -fsS --max-time 3 http://127.0.0.1:8788/health 2>/dev/null \
+    | python3 -c "import json,sys; c=json.load(sys.stdin).get('claude_account') or {}; print(f'  claude account:     {c.get(\"current\",\"?\")} (rotation {\"on\" if c.get(\"rotation\") else \"off\"})')" \
+    || true
 fi
 sqlite3 "$ROOT/state/trajectory_index.sqlite3" \
   "SELECT '  index:              ' || COUNT(*) || ' chunks, ' || SUM(CASE WHEN embedding_blob IS NOT NULL OR embedding_json != '[]' THEN 1 ELSE 0 END) || ' embedded, ' || COUNT(DISTINCT source_ref) || ' sessions' FROM trajectory_chunks;" 2>/dev/null || true
