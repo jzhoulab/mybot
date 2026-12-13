@@ -441,6 +441,17 @@ final class AppModel: ObservableObject {
     /// to re-run GROUP BY scans over the (GB-sized) index each tick — ~430 CPU
     /// minutes a day and real battery drain. Nothing changed → nothing to do.
     private var lastReloadFingerprint = ""
+    /// One reload at a time. A reload that outlasted the 15s tick used to be
+    /// joined by the next tick's, and the next: four passes over the index at
+    /// once, 100–160% CPU for as long as the server was writing. A request
+    /// that arrives mid-reload runs once, after it (forced if any was).
+    private var reloadRunning = false
+    private var reloadQueued: Bool?
+    private var lastReloadAt = Date.distantPast
+    /// While the server writes the index (a refresh runs for minutes), the
+    /// fingerprint changes every tick; catch up at most once a minute.
+    private static let minReloadInterval: TimeInterval = 60
+    private var busyRetry: DispatchWorkItem?
 
     private nonisolated static func reloadFingerprint(_ cfg: MybotConfig) -> String {
         let fm = FileManager.default
@@ -459,14 +470,25 @@ final class AppModel: ObservableObject {
     }
 
     func reload(force: Bool = false) {
+        if reloadRunning {
+            reloadQueued = (reloadQueued ?? false) || force
+            return
+        }
+        reloadRunning = true
         let cfg = config
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: force ? .userInitiated : .utility).async {
+            defer { DispatchQueue.main.async { self.reloadFinished() } }
             let fingerprint = AppModel.reloadFingerprint(cfg)
-            let unchanged: Bool = DispatchQueue.main.sync {
-                !force && !self.projects.isEmpty && !self.indexBusy
-                    && fingerprint == self.lastReloadFingerprint
+            let skip: Bool = DispatchQueue.main.sync {
+                let routine = !force && !self.projects.isEmpty && !self.indexBusy
+                if routine && (fingerprint == self.lastReloadFingerprint
+                               || Date().timeIntervalSince(self.lastReloadAt) < AppModel.minReloadInterval) {
+                    return true
+                }
+                self.lastReloadAt = Date()
+                return false
             }
-            if unchanged { return }
+            if skip { return }
             let reader = IndexReader(dbPath: cfg.dbPath.path)
             let policy = AccessPolicy.load(cfg.accessConfigPath)
             guard let rows = reader.projects(), let snapshot = reader.health() else {
@@ -525,7 +547,7 @@ final class AppModel: ObservableObject {
 
             // Automated clusters: counts from the index, exclusion from policy.
             // An excluded cluster is purged, so it exists only in the policy.
-            let counts = reader.automatedClusters()
+            let counts = snapshot.clusters
             let excluded = policy.excludedClusters()
 
             // Current agent model id, read straight from model_config.json (local).
@@ -566,9 +588,22 @@ final class AppModel: ObservableObject {
     private nonisolated func holdSnapshotWhileBusy() {
         DispatchQueue.main.async {
             self.indexBusy = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            // One retry pending at most: each failed read used to schedule its
+            // own, so the retry chains multiplied while the index stayed busy.
+            self.busyRetry?.cancel()
+            let retry = DispatchWorkItem {
                 if self.indexBusy { self.reload(force: true) }
             }
+            self.busyRetry = retry
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: retry)
+        }
+    }
+
+    private func reloadFinished() {
+        reloadRunning = false
+        if let force = reloadQueued {
+            reloadQueued = nil
+            reload(force: force)
         }
     }
 

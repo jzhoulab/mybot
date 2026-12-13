@@ -166,46 +166,55 @@ final class IndexReader {
         return out
     }
 
-    /// Automated sessions per cluster (origin_detail), e.g. sdk/exec/subagent.
-    func automatedClusters() -> [String: Int] {
-        guard let db = openReadOnly() else { return [:] }
-        defer { sqlite3_close(db) }
-        var out: [String: Int] = [:]
+    /// Automated sessions: how many, and how many per cluster (origin_detail,
+    /// e.g. sdk/exec/subagent). Origin is set per session, so each session's
+    /// first chunk answers for it — ~1.5k lookups through the
+    /// (source_ref, chunk_index) index. Asking every chunk instead reads the
+    /// whole multi-GB table: metadata_json sits behind the chunk text, so each
+    /// row's overflow pages come along.
+    private func automatedSessions(_ db: OpaquePointer) -> (total: Int, clusters: [String: Int])? {
         var stmt: OpaquePointer?
         let sql = """
-            SELECT COALESCE(json_extract(metadata_json, '$.origin_detail'), ''),
-                   COUNT(DISTINCT source_ref)
-            FROM trajectory_chunks
-            WHERE json_extract(metadata_json, '$.origin') = 'automated'
+            SELECT COALESCE(json_extract(c.metadata_json, '$.origin_detail'), ''), COUNT(*)
+            FROM (SELECT source_ref, MIN(chunk_index) AS first FROM trajectory_chunks GROUP BY source_ref) s
+            JOIN trajectory_chunks c ON c.source_ref = s.source_ref AND c.chunk_index = s.first
+            WHERE json_extract(c.metadata_json, '$.origin') = 'automated'
             GROUP BY 1
             """
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                let detail = text(stmt, 0)
-                guard !detail.isEmpty else { continue }  // legacy rows: run classify to backfill
-                out[detail, default: 0] += Int(sqlite3_column_int(stmt, 1))
-            }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            sqlite3_finalize(stmt)
+            return nil
         }
-        sqlite3_finalize(stmt)
-        return out
+        defer { sqlite3_finalize(stmt) }
+        var total = 0
+        var clusters: [String: Int] = [:]
+        var rc = sqlite3_step(stmt)
+        while rc == SQLITE_ROW {
+            let detail = text(stmt, 0)
+            let count = Int(sqlite3_column_int(stmt, 1))
+            total += count
+            if !detail.isEmpty { clusters[detail, default: 0] += count }  // legacy rows: run classify to backfill
+            rc = sqlite3_step(stmt)
+        }
+        return rc == SQLITE_DONE ? (total, clusters) : nil
     }
 
-    /// Cheap health snapshot: a few counts and a max — instant.
+    /// Cheap health snapshot, every number answered from an index.
     /// nil = read failed (locked/busy) — unknown, not "empty index".
-    func health() -> (total: Int, embedded: Int, indexedAt: String, automated: Int)? {
+    func health() -> (total: Int, embedded: Int, indexedAt: String, automated: Int, clusters: [String: Int])? {
         guard let db = openReadOnly() else { return nil }
         defer { sqlite3_close(db) }
+        // Embedded = all chunks minus those the partial index lists as still
+        // missing a vector. Counting non-null embeddings directly is a full
+        // table pass.
         guard let total = scalarInt(db, "SELECT COUNT(*) FROM trajectory_chunks"),
-              let embedded = scalarInt(
+              let missing = scalarInt(
                   db,
-                  "SELECT COUNT(*) FROM trajectory_chunks WHERE embedding_blob IS NOT NULL OR embedding_json != '[]'"
+                  "SELECT COUNT(*) FROM trajectory_chunks WHERE embedding_blob IS NULL AND embedding_json = '[]'"
               ),
-              let automated = scalarInt(
-                  db,
-                  "SELECT COUNT(DISTINCT source_ref) FROM trajectory_chunks WHERE json_extract(metadata_json, '$.origin') = 'automated'"
-              )
+              let automated = automatedSessions(db)
         else { return nil }
         let indexedAt = scalarText(db, "SELECT MAX(indexed_at) FROM trajectory_chunks")
-        return (total, embedded, indexedAt, automated)
+        return (total, total - missing, indexedAt, automated.total, automated.clusters)
     }
 }
