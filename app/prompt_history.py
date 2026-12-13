@@ -21,6 +21,7 @@ import threading
 from datetime import datetime, timezone
 from typing import Any, Callable
 
+from sources.common import iter_complete_jsonl_lines
 from sources.models import normalize_text
 
 STOPWORDS = frozenset(
@@ -103,18 +104,25 @@ class PromptHistoryStore:
                 );
                 """
             )
+            # Where each log was read to (the end of its last complete line)
+            # and which file that was, so a grown log is read from there.
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(prompt_history_files)")}
+            for column in ("read_offset", "inode"):
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE prompt_history_files ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
 
     # ---- import ------------------------------------------------------------
 
     @staticmethod
-    def _iter_history_file(path: str, source_name: str):
+    def _iter_history_file(path: str, source_name: str, start: int = 0, progress: list[int] | None = None):
+        """Prompts in the log from byte `start`; `progress[0]` follows the end
+        of the last complete line read."""
         try:
-            handle = open(path, encoding="utf-8", errors="replace")
-        except OSError:
-            return
-        with handle:
-            for line in handle:
-                line = line.strip()
+            lines = iter_complete_jsonl_lines(path, start)
+            for line, end in lines:
+                if progress is not None:
+                    progress[0] = end
+                line = (line or "").strip()
                 if not line:
                     continue
                 try:
@@ -161,6 +169,8 @@ class PromptHistoryStore:
                 if text.startswith("/") and " " not in text.strip():
                     continue  # slash commands (/agents, /clear) are noise
                 yield session_id, ts, cwd, text
+        except OSError:
+            return
 
     def refresh(
         self,
@@ -178,8 +188,11 @@ class PromptHistoryStore:
         skipped_policy = 0
         seen_files = 0
         unchanged_files = 0
-        # The logs are append-only; skip a file whose size/mtime we already
-        # imported under the same policy so the periodic refresh costs ~nothing.
+        policy_changed = False
+        # The logs are append-only: skip a file whose size/mtime we already
+        # imported under the same policy, and read a grown one from where the
+        # last read ended (re-reading whole logs — 34k prompts — every few
+        # minutes was seconds of CPU per refresh).
         policy_key = policy_key or ""
         with self._lock, self._connect() as conn:
             for source_name, paths in history_paths.items():
@@ -192,17 +205,28 @@ class PromptHistoryStore:
                     except OSError:
                         continue
                     prior = conn.execute(
-                        "SELECT size, mtime, policy_key FROM prompt_history_files WHERE path = ?", (path,)
+                        "SELECT size, mtime, policy_key, read_offset, inode FROM prompt_history_files WHERE path = ?",
+                        (path,),
                     ).fetchone()
+                    same_policy = prior is not None and str(prior["policy_key"]) == policy_key
+                    if prior is not None and not same_policy:
+                        policy_changed = True
                     if (
-                        prior is not None
+                        same_policy
                         and int(prior["size"]) == int(stat.st_size)
                         and abs(float(prior["mtime"]) - float(stat.st_mtime)) < 1e-6
-                        and str(prior["policy_key"]) == policy_key
                     ):
                         unchanged_files += 1
                         continue
-                    for session_id, ts, cwd, text in self._iter_history_file(path, source_name):
+                    start = 0
+                    if (
+                        same_policy
+                        and int(prior["inode"] or 0) == int(stat.st_ino)
+                        and 0 < int(prior["read_offset"] or 0) <= int(stat.st_size)
+                    ):
+                        start = int(prior["read_offset"])  # same file, grown: read what was appended
+                    progress = [start]
+                    for session_id, ts, cwd, text in self._iter_history_file(path, source_name, start, progress):
                         if is_allowed is not None and not is_allowed(source_name, session_id, cwd):
                             skipped_policy += 1
                             continue
@@ -219,11 +243,14 @@ class PromptHistoryStore:
                             )
                             inserted += 1
                     conn.execute(
-                        "INSERT OR REPLACE INTO prompt_history_files(path, size, mtime, policy_key) VALUES (?, ?, ?, ?)",
-                        (path, int(stat.st_size), float(stat.st_mtime), policy_key),
+                        "INSERT OR REPLACE INTO prompt_history_files(path, size, mtime, policy_key, read_offset, inode) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (path, int(stat.st_size), float(stat.st_mtime), policy_key, progress[0], int(stat.st_ino)),
                     )
             purged = 0
-            if is_allowed is not None and (inserted or unchanged_files < seen_files):
+            # New rows were checked as they went in; only a changed policy can
+            # make stored rows disallowed.
+            if is_allowed is not None and policy_changed:
                 rows = conn.execute(
                     "SELECT DISTINCT source_name, session_id, cwd FROM prompt_history"
                 ).fetchall()
