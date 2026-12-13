@@ -2,6 +2,15 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# The menu app starts this at login with launchd's PATH (/usr/bin:/bin:/usr/sbin:/sbin),
+# where the server can't find agy (Gemini), node (Codex) or hopa: every Gemini
+# and Codex pulse failed from 2026-12-07 on. Add the usual tool directories.
+for dir in /usr/local/bin /opt/homebrew/bin "$HOME/.local/bin"; do
+  if [[ -d "$dir" && ":$PATH:" != *":$dir:"* ]]; then
+    PATH="$dir:$PATH"
+  fi
+done
+export PATH
 SERVER_ENV_FILE="$ROOT_DIR/.env"
 ENV_FILE="$ROOT_DIR/.discord.env"
 PYTHON_BIN="$ROOT_DIR/.venv/bin/python"
