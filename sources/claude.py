@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+from dataclasses import dataclass, field
 from typing import Any
 
 from .access import TrajectoryAccessAccount, discover_claude_metadata
@@ -15,7 +17,7 @@ from .common import (
     discovery_cache_put,
     discovery_cache_signature,
     is_real_user_text,
-    iter_bounded_jsonl_lines,
+    iter_complete_jsonl_lines,
     make_detailed_summary,
     make_short_summary,
     parse_timestamp,
@@ -23,6 +25,129 @@ from .common import (
 )
 from .models import NormalizedTrajectory, TrajectorySourceAdapter
 from .origin import classify_claude_origin_detailed, parse_agent_marker
+
+
+# A live transcript grows every few minutes and some reach a gigabyte; parsing
+# each one from byte 0 whenever it changed was most of every refresh (80 CPU-s
+# a pass, ~2.7M JSON lines). Discovery is a fold over the lines, so keep the
+# fold per file (keyed by inode) with the offset of its last complete line,
+# and on growth read only what was appended. A new inode, or a file shorter
+# than the saved offset, means it was replaced or rewritten: start over.
+
+
+@dataclass
+class _TranscriptScan:
+    inode: int = 0
+    offset: int = 0
+    first_ts: Any = None
+    last_ts: Any = None
+    slug: str = ""
+    cwd: Any = None
+    entrypoints: list = field(default_factory=list)
+    turns: list = field(default_factory=list)
+    sidechain: bool = False
+    human_turns: int = 0
+    agent_marker: Any = None
+
+
+_TRANSCRIPT_SCANS: dict[str, _TranscriptScan] = {}
+_TRANSCRIPT_SCANS_MAX = 6000
+# Two lookups (the request path's and the index's) can discover at once; a
+# scan must not be folded by both.
+_TRANSCRIPT_SCAN_LOCK = threading.Lock()
+
+
+def _fold_transcript_line(scan: _TranscriptScan, line: str) -> None:
+    try:
+        entry = json.loads(line)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(entry, dict):
+        return
+    if entry.get("isSidechain") or entry.get("agentId"):
+        # subagent transcript lines (these claim entrypoint "cli")
+        scan.sidechain = True
+    etype = entry.get("type")
+    ts = parse_timestamp(entry.get("timestamp", ""))
+    ts_text = ts.isoformat() if ts else None
+    if ts:
+        scan.first_ts = ts if scan.first_ts is None else scan.first_ts
+        scan.last_ts = ts
+    scan.slug = scan.slug or entry.get("slug", "")
+    scan.cwd = entry.get("cwd") or scan.cwd
+    entrypoint = str(entry.get("entrypoint") or "").strip()
+    if entrypoint and entrypoint not in scan.entrypoints:
+        scan.entrypoints.append(entrypoint)
+
+    if etype == "assistant":
+        message = entry.get("message", {})
+        texts = []
+        for block in message.get("content", []) if isinstance(message, dict) else []:
+            if isinstance(block, dict) and block.get("type") == "text":
+                texts.append(block.get("text", ""))
+        if texts:
+            append_turn(scan.turns, "assistant", "\n".join(texts), ts_text)
+        return
+
+    if etype == "user":
+        message = entry.get("message", {})
+        content = message.get("content", "") if isinstance(message, dict) else ""
+        text = ""
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    text = block.get("text", "")
+                    break
+                if isinstance(block, str):
+                    text = block
+                    break
+        if scan.agent_marker is None:
+            scan.agent_marker = parse_agent_marker(text)
+        # a *genuine* typed turn: not a tool result / meta /
+        # sidechain line, and not injected boilerplate
+        has_tool_result = isinstance(content, list) and any(
+            isinstance(block, dict) and block.get("type") == "tool_result"
+            for block in content
+        )
+        if (
+            not has_tool_result
+            and not entry.get("isSidechain")
+            and not entry.get("isMeta")
+            and str(entry.get("userType") or "external") == "external"
+            and is_real_user_text(text)
+            and not text.strip().startswith("Caveat:")
+        ):
+            scan.human_turns += 1
+        append_turn(scan.turns, "user", text, ts_text)
+
+
+def _scan_transcript(path: str, discovered_cwd: Any, discovered_entrypoints: list[str]) -> _TranscriptScan | None:
+    """The transcript folded to its last complete line, reading only what was
+    appended since the last call. None if the file is gone."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    with _TRANSCRIPT_SCAN_LOCK:
+        scan = _TRANSCRIPT_SCANS.get(path)
+        if scan is None or scan.inode != info.st_ino or info.st_size < scan.offset:
+            scan = _TranscriptScan(inode=int(info.st_ino), cwd=discovered_cwd,
+                                   entrypoints=list(discovered_entrypoints))
+        try:
+            for line, end in iter_complete_jsonl_lines(path, scan.offset):
+                if line is not None:
+                    _fold_transcript_line(scan, line)
+                scan.offset = end
+        except OSError:
+            _TRANSCRIPT_SCANS.pop(path, None)
+            return None
+        if path not in _TRANSCRIPT_SCANS and len(_TRANSCRIPT_SCANS) >= _TRANSCRIPT_SCANS_MAX:
+            for stale in list(_TRANSCRIPT_SCANS)[: _TRANSCRIPT_SCANS_MAX // 10]:
+                _TRANSCRIPT_SCANS.pop(stale, None)
+        _TRANSCRIPT_SCANS[path] = scan
+        return scan
 
 
 class ClaudeSourceAdapter(TrajectorySourceAdapter):
@@ -91,80 +216,17 @@ class ClaudeSourceAdapter(TrajectorySourceAdapter):
 
         for path, discovered_cwd, discovered_entrypoints, signature in files:
             # The stat taken before parsing: if the file grows mid-parse, the
-            # next pass sees a new signature and parses it again.
-            first_ts = None
-            last_ts = None
-            slug = ""
-            cwd = discovered_cwd
-            entrypoints = list(discovered_entrypoints)
-            turns = []
-            sidechain = False
-            human_turns = 0
-            agent_marker = None
-
-            for line in iter_bounded_jsonl_lines(path):
-                if line is not None:
-                    try:
-                        entry = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if entry.get("isSidechain") or entry.get("agentId"):
-                        # subagent transcript lines (these claim entrypoint "cli")
-                        sidechain = True
-                    etype = entry.get("type")
-                    ts = parse_timestamp(entry.get("timestamp", ""))
-                    ts_text = ts.isoformat() if ts else None
-                    if ts:
-                        first_ts = ts if first_ts is None else first_ts
-                        last_ts = ts
-                    slug = slug or entry.get("slug", "")
-                    cwd = entry.get("cwd") or cwd
-                    entrypoint = str(entry.get("entrypoint") or "").strip()
-                    if entrypoint and entrypoint not in entrypoints:
-                        entrypoints.append(entrypoint)
-
-                    if etype == "assistant":
-                        message = entry.get("message", {})
-                        texts = []
-                        for block in message.get("content", []) if isinstance(message, dict) else []:
-                            if isinstance(block, dict) and block.get("type") == "text":
-                                texts.append(block.get("text", ""))
-                        if texts:
-                            append_turn(turns, "assistant", "\n".join(texts), ts_text)
-                        continue
-
-                    if etype == "user":
-                        message = entry.get("message", {})
-                        content = message.get("content", "") if isinstance(message, dict) else ""
-                        text = ""
-                        if isinstance(content, str):
-                            text = content
-                        elif isinstance(content, list):
-                            for block in content:
-                                if isinstance(block, dict) and block.get("type") == "text":
-                                    text = block.get("text", "")
-                                    break
-                                if isinstance(block, str):
-                                    text = block
-                                    break
-                        if agent_marker is None:
-                            agent_marker = parse_agent_marker(text)
-                        # a *genuine* typed turn: not a tool result / meta /
-                        # sidechain line, and not injected boilerplate
-                        has_tool_result = isinstance(content, list) and any(
-                            isinstance(block, dict) and block.get("type") == "tool_result"
-                            for block in content
-                        )
-                        if (
-                            not has_tool_result
-                            and not entry.get("isSidechain")
-                            and not entry.get("isMeta")
-                            and str(entry.get("userType") or "external") == "external"
-                            and is_real_user_text(text)
-                            and not text.strip().startswith("Caveat:")
-                        ):
-                            human_turns += 1
-                        append_turn(turns, "user", text, ts_text)
+            # next pass sees a new signature and folds in what was appended.
+            scan = _scan_transcript(path, discovered_cwd, discovered_entrypoints)
+            if scan is None:
+                continue
+            # Copies: the scan keeps folding as the file grows, and a session
+            # handed out must not change under its holder.
+            turns = list(scan.turns)
+            entrypoints = list(scan.entrypoints)
+            cwd = scan.cwd
+            first_ts, last_ts, slug = scan.first_ts, scan.last_ts, scan.slug
+            sidechain, human_turns, agent_marker = scan.sidechain, scan.human_turns, scan.agent_marker
 
             user_turns = [turn.text for turn in turns if turn.role == "user"]
             assistant_turns = [turn.text for turn in turns if turn.role == "assistant"]

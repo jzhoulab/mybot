@@ -45,7 +45,7 @@ class ClaudeSkipCacheTest(unittest.TestCase):
         empty = self.write("no-typed-turns", [line("assistant", "hello", "2026-11-19T11:00:00Z")], 2_000)
         cold = self.discover()
         self.assertEqual(cold, ["real"])
-        with mock.patch("sources.claude.iter_bounded_jsonl_lines", wraps=common.iter_bounded_jsonl_lines) as reads:
+        with mock.patch("sources.claude.iter_complete_jsonl_lines", wraps=common.iter_complete_jsonl_lines) as reads:
             self.assertEqual(self.discover(), cold)
         self.assertEqual(reads.call_count, 0)
         # A user turn arrives: the file changed, so it is parsed again and kept.

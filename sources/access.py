@@ -4,11 +4,12 @@ import dataclasses
 
 import json
 import os
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .common import recent_files
+from .common import iter_complete_jsonl_lines, recent_files
 
 _INCLUDE_WORKDIR_MEMO: dict[tuple[str, str | None], bool] = {}
 _POLICY_KEY_MEMO: dict[str, str] = {}
@@ -130,9 +131,11 @@ class TrajectoryAccessAccount:
         """Fingerprint of every field that affects discovery filtering, so a
         stat-keyed discovery cache is invalidated when the policy changes."""
         import hashlib
-        import json as _json
 
-        payload = _json.dumps(dataclasses.asdict(self), sort_keys=True, default=str)
+        # The dataclass repr covers every field, in a fixed order; it is ~3x
+        # cheaper than asdict + json, and this runs per include_workdir check
+        # (tens of thousands per refresh).
+        payload = repr(self)
         cached = _POLICY_KEY_MEMO.get(payload)
         if cached is None:
             cached = hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
@@ -630,54 +633,64 @@ def peek_codex_session_meta(path: str) -> tuple[str | None, str | None, str]:
     return session_id, workdir, source_kind
 
 
-_CLAUDE_HEAD_MEMO: dict[str, tuple[tuple[int, int], tuple[str | None, str | None, list[str]]]] = {}
+@dataclass
+class _ClaudeHeadScan:
+    """discover_claude_metadata's read of one transcript, up to `offset`.
+    `done`: all three fields were found, so appended lines can't change the
+    answer."""
+    inode: int = 0
+    offset: int = 0
+    session_id: str | None = None
+    workdir: str | None = None
+    entrypoints: list[str] = field(default_factory=list)
+    done: bool = False
+
+
+_CLAUDE_HEAD_MEMO: dict[str, _ClaudeHeadScan] = {}
+_CLAUDE_HEAD_LOCK = threading.Lock()
 
 
 def discover_claude_metadata(path: str) -> tuple[str | None, str | None, list[str]]:
-    """Head-of-file (session_id, cwd, entrypoints), memoized by size+mtime:
-    discovery runs every few minutes over thousands of transcripts, most of
-    them unchanged (and many rejected by policy, so never session-cached)."""
-    try:
-        stat = os.stat(path)
-        key = (int(stat.st_size), int(stat.st_mtime_ns))
-    except OSError:
-        key = None
-    if key is not None:
-        cached = _CLAUDE_HEAD_MEMO.get(path)
-        if cached is not None and cached[0] == key:
-            session_id, workdir, entrypoints = cached[1]
-            return session_id, workdir, list(entrypoints)
-    result = _discover_claude_metadata_uncached(path)
-    if key is not None:
-        _CLAUDE_HEAD_MEMO[path] = (key, (result[0], result[1], list(result[2])))
-    return result
-
-
-def _discover_claude_metadata_uncached(path: str) -> tuple[str | None, str | None, list[str]]:
-    session_id = os.path.basename(path).replace(".jsonl", "")
+    """Head-of-file (session_id, cwd, entrypoints). Discovery asks every few
+    minutes over thousands of transcripts, so the read is kept per file
+    (by inode): an unchanged or grown file is answered from it, reading only
+    the appended lines when the head never named all three (a transcript
+    without an entrypoint is read to its end — gigabytes for a live one)."""
     fallback_workdir = decode_claude_project_slug(path)
-    workdir = None
-    entrypoints: list[str] = []
-    seen_entrypoints: set[str] = set()
-
-    with open(path) as handle:
-        for line in handle:
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if entry.get("sessionId"):
-                session_id = str(entry.get("sessionId"))
-            if entry.get("entrypoint"):
-                entrypoint = str(entry.get("entrypoint")).strip()
-                if entrypoint and entrypoint not in seen_entrypoints:
-                    seen_entrypoints.add(entrypoint)
-                    entrypoints.append(entrypoint)
-            if entry.get("cwd"):
-                workdir = str(entry.get("cwd"))
-            if session_id and workdir and entrypoints:
-                break
-    return session_id, workdir or fallback_workdir, entrypoints
+    try:
+        info = os.stat(path)
+    except OSError:
+        info = None
+    with _CLAUDE_HEAD_LOCK:
+        scan = _CLAUDE_HEAD_MEMO.get(path) if info is not None else None
+        if scan is None or scan.inode != info.st_ino or info.st_size < scan.offset:
+            scan = _ClaudeHeadScan(inode=int(info.st_ino) if info is not None else 0,
+                                   session_id=os.path.basename(path).replace(".jsonl", ""))
+        if not scan.done:
+            for line, end in iter_complete_jsonl_lines(path, scan.offset):
+                scan.offset = end
+                if line is None:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("sessionId"):
+                    scan.session_id = str(entry.get("sessionId"))
+                if entry.get("entrypoint"):
+                    entrypoint = str(entry.get("entrypoint")).strip()
+                    if entrypoint and entrypoint not in scan.entrypoints:
+                        scan.entrypoints.append(entrypoint)
+                if entry.get("cwd"):
+                    scan.workdir = str(entry.get("cwd"))
+                if scan.session_id and scan.workdir and scan.entrypoints:
+                    scan.done = True
+                    break
+        if info is not None:
+            _CLAUDE_HEAD_MEMO[path] = scan
+        return scan.session_id, scan.workdir or fallback_workdir, list(scan.entrypoints)
 
 
 def discover_claude_workdir(path: str) -> tuple[str | None, str | None]:

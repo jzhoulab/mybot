@@ -4,6 +4,7 @@ import glob
 import os
 import re
 from datetime import datetime
+from stat import S_ISREG
 
 from .models import NormalizedTurn, normalize_text
 
@@ -71,6 +72,32 @@ def iter_bounded_jsonl_lines(path: str, *, max_total_bytes: int | None = None):
             yield raw.decode("utf-8", "replace")
 
 
+def iter_complete_jsonl_lines(path: str, offset: int = 0):
+    """Yield (line, end_offset) for each complete line from byte `offset`:
+    the decoded line (None for an oversized one, skipped as above) and the
+    file offset just past it. Stops before a last line that is still being
+    written (no newline yet), so a reader that saves the last end_offset and
+    later resumes there never splits a line. Raises OSError if the file is
+    gone."""
+    with open(path, "rb") as handle:
+        handle.seek(offset)
+        while True:
+            raw = handle.readline(MAX_JSONL_LINE_BYTES)
+            if not raw.endswith(b"\n"):
+                if len(raw) < MAX_JSONL_LINE_BYTES:
+                    return  # end of file, or a partial last line: resume before it
+                # oversized line: drain to its newline without buffering it
+                while True:
+                    extra = handle.readline(MAX_JSONL_LINE_BYTES)
+                    if not extra:
+                        return  # still being written
+                    if extra.endswith(b"\n"):
+                        break
+                yield None, handle.tell()
+                continue
+            yield raw.decode("utf-8", "replace"), handle.tell()
+
+
 def parse_timestamp(raw: str) -> datetime | None:
     if not raw or not isinstance(raw, str):
         return None
@@ -84,11 +111,19 @@ def recent_files(patterns: list[str], limit: int) -> list[str]:
     """Newest-first source files. `limit <= 0` means no cap — callers that
     filter as they scan use that to rank by recency over the files they can
     actually use, rather than over raw files."""
-    files: list[str] = []
+    # One stat per file (it was isfile + getmtime: two, over tens of
+    # thousands of transcripts, several times per refresh).
+    stamped: list[tuple[float, str]] = []
     for pattern in patterns:
-        files.extend(glob.glob(os.path.expanduser(pattern), recursive=True))
-    files = [path for path in files if os.path.isfile(path)]
-    files.sort(key=lambda path: os.path.getmtime(path), reverse=True)
+        for path in glob.glob(os.path.expanduser(pattern), recursive=True):
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            if S_ISREG(info.st_mode):
+                stamped.append((info.st_mtime, path))
+    stamped.sort(key=lambda item: item[0], reverse=True)
+    files = [path for _, path in stamped]
     return files if limit <= 0 else files[:limit]
 
 
