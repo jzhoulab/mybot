@@ -125,8 +125,27 @@ class LocalEmbedder:
                 torch.set_num_threads(threads)
             except Exception:  # pragma: no cover - torch always ships with sentence-transformers
                 pass
-        self._model = SentenceTransformer(self.model_name, device=device)
+        self._model = self._open_model(SentenceTransformer, device)
         return self._model
+
+    def _open_model(self, factory: Any, device: str | None) -> Any:
+        # The local copy first: no network, so an expired Hugging Face sign-in,
+        # a Hub outage or being offline can't stop search or indexing. Only
+        # when it isn't cached (after a cache clear) download it, and without
+        # the stored token: the default model is public, and the Hub refuses
+        # even public files to an expired token (401; this stalled indexing
+        # in Dec 2026). A private model still gets the token as a last try.
+        try:
+            return factory(self.model_name, device=device, local_files_only=True)
+        except Exception:
+            pass
+        try:
+            return factory(self.model_name, device=device, token=False)
+        except Exception as anonymous_error:
+            try:
+                return factory(self.model_name, device=device)
+            except Exception:
+                raise anonymous_error from None
 
     def encode(self, texts: list[str], *, prefix: str) -> list[list[float]]:
         if not texts:
