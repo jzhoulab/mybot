@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -97,14 +98,25 @@ class MemoryRecord:
 
 
 class LocalEmbedder:
+    # After a failed load, fail fast for this long rather than asking the Hub
+    # again for every indexing batch and every search.
+    LOAD_RETRY_SECONDS = 300.0
+
     def __init__(self, model_name: str) -> None:
         self.model_name = model_name
         self._model: Any | None = None
         self._lock = threading.Lock()
+        self.load_error = ""
+        self._load_failed_at: float | None = None
 
     def _load_model(self) -> Any:
         if self._model is not None:
             return self._model
+        if (
+            self._load_failed_at is not None
+            and time.monotonic() - self._load_failed_at < self.LOAD_RETRY_SECONDS
+        ):
+            raise RuntimeError(f"embedding model {self.model_name} unavailable: {self.load_error}")
         try:
             from sentence_transformers import SentenceTransformer
         except ImportError as exc:  # pragma: no cover - runtime dependency check
@@ -125,7 +137,19 @@ class LocalEmbedder:
                 torch.set_num_threads(threads)
             except Exception:  # pragma: no cover - torch always ships with sentence-transformers
                 pass
-        self._model = self._open_model(SentenceTransformer, device)
+        try:
+            self._model = self._open_model(SentenceTransformer, device)
+        except Exception as exc:
+            lines = [line.strip() for line in str(exc).splitlines() if line.strip()] or [type(exc).__name__]
+            self.load_error = (lines[0] if len(lines) == 1 else f"{lines[0]} ... {lines[-1]}")[:300]
+            self._load_failed_at = time.monotonic()
+            print(
+                f"Embedding model {self.model_name} could not load; keyword search and text "
+                f"indexing go on, retry in {int(self.LOAD_RETRY_SECONDS)}s: {self.load_error}"
+            )
+            raise
+        self.load_error = ""
+        self._load_failed_at = None
         return self._model
 
     def _open_model(self, factory: Any, device: str | None) -> Any:

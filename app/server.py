@@ -4806,6 +4806,9 @@ class ChatHandler(BaseHTTPRequestHandler):
                     "semantic_memory_stats": self.server.state.memory_store.get_stats(),
                     "sync_auth_configured": self.server.state.sync_auth.configured(),
                     "index_refresh_paused_on_battery": self.server.state.background_refresh_paused_on_battery,
+                    "index_refresh_last_ok": self.server.state.background_refresh_last_ok,
+                    "index_refresh_error": self.server.state.background_refresh_error,
+                    "embedding_model_error": self.server.state.trajectory_chunk_index.embedder.load_error,
                     "claude_account": self.server.state.provider.claude_accounts.status(),
                 },
             )

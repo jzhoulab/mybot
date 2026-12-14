@@ -383,14 +383,20 @@ class TrajectoryChunkIndex:
             return [[] for _ in drafts]
 
         embeddings: list[list[float]] = []
-        for index in range(0, len(drafts), VECTOR_BATCH_SIZE):
-            batch = drafts[index : index + VECTOR_BATCH_SIZE]
-            embeddings.extend(
-                self.embedder.encode(
-                    [draft.text for draft in batch],
-                    prefix=EMBEDDING_PREFIX,
+        try:
+            for index in range(0, len(drafts), VECTOR_BATCH_SIZE):
+                batch = drafts[index : index + VECTOR_BATCH_SIZE]
+                embeddings.extend(
+                    self.embedder.encode(
+                        [draft.text for draft in batch],
+                        prefix=EMBEDDING_PREFIX,
+                    )
                 )
-            )
+        except Exception:
+            # No model (the embedder logs why). Index the text anyway so
+            # keyword search stays current; the per-cycle vector backfill
+            # embeds these chunks once the model loads again.
+            return [[] for _ in drafts]
         return embeddings
 
     def _delete_source_refs(self, conn: sqlite3.Connection, source_refs: list[str]) -> int:
@@ -1674,7 +1680,11 @@ class TrajectoryChunkIndex:
         query_text = focus_query(query) or query
         if not query_text:
             return []
-        query_embedding = self.embedder.encode([query_text], prefix=QUERY_PREFIX)[0]
+        try:
+            query_embedding = self.embedder.encode([query_text], prefix=QUERY_PREFIX)[0]
+        except Exception:
+            # No model (the embedder logs why): keyword matches still answer.
+            return []
         if candidate_rowids:
             return self._score_vector_rows(
                 query_embedding=query_embedding,
