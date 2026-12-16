@@ -23,6 +23,12 @@ conversation is told from an `agy -p` run: print mode appears in neither file.
 Without a history entry the folder is inferred from the paths the agent's
 tools used. Upgraded installs can hold the same conversation under more than
 one brain/ folder, so a conversation is read once, from its fullest copy.
+
+A harness that runs the CLI once per item (an eval or benchmark) leaves many
+one-shot conversations, in one folder or in sibling per-item folders, that all
+open with the same templated prompt. Those are labeled automated ("batch") and get their own share of the
+recent-conversation window, so they can't crowd a person's conversations out
+of it.
 """
 from __future__ import annotations
 
@@ -31,6 +37,7 @@ import json
 import os
 import re
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timezone
 from urllib.parse import unquote, urlparse
 
@@ -57,6 +64,15 @@ _REQUEST_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.S)
 _PATH_ARG_RE = re.compile(r"(?i)(cwd|workdir|directory|dir|path|file|target)")
 _UUID_RE = re.compile(r"^[0-9a-fA-F-]{8,}$")
 _MODEL_RE = re.compile(r"Model Selection`?\s+from\s+.*?\s+to\s+(.+?)(?:\.\s|\.$|\n|<)|Model Selection[^\n]*?:\s*([^\n<]+)")
+# A batch: at least this many one-shot conversations (one prompt, at most
+# BATCH_MAX_TURNS turns) under one parent folder that open with the same prompt
+# (first BATCH_PROMPT_CHARS characters). The parent, because harnesses give
+# each item its own folder (.../run/q492, .../run/q501). On Dec 15 2026 a
+# benchmark harness made 3,500 in an evening; counted as a person's they filled
+# the whole window, so real conversations idle a few hours were never re-read.
+BATCH_MIN_CONVERSATIONS = 20
+BATCH_PROMPT_CHARS = 80
+BATCH_MAX_TURNS = 3
 _STEP_CLOCK_RE = re.compile(r"^(?:Created|Completed) At: .*\n?", re.M)
 _index_cache: dict[str, tuple[list, dict]] = {}
 TRANSCRIPT_TAIL = os.path.join(".system_generated", "logs", "transcript_full.jsonl")
@@ -206,6 +222,27 @@ def best_transcript(folders: list[str]) -> str:
     return max(candidates)[2] if candidates else ""
 
 
+def batch_key(session: NormalizedTrajectory) -> tuple[str, str] | None:
+    """(parent folder, opening prompt) of a one-shot conversation, else None.
+    Real work started from one templated prompt (an agent-spawned worker) runs
+    many turns, so it never counts."""
+    if int(session.metadata.get("human_turns") or 0) > 1 or len(session.turns) > BATCH_MAX_TURNS:
+        return None
+    first = next((turn.text for turn in session.turns if turn.role == "user"), "")
+    prompt = " ".join(first.split())[:BATCH_PROMPT_CHARS]
+    if len(prompt) < 20:
+        return None
+    return os.path.dirname(str(session.metadata.get("cwd") or "").rstrip("/")), prompt
+
+
+def as_batch(session: NormalizedTrajectory) -> NormalizedTrajectory:
+    """The session labeled automated/batch (a copy: the discovery cache keeps
+    the original). An already-automated one (e.g. `agy -p`) keeps its label."""
+    if session.metadata.get("origin") == "automated":
+        return session
+    return replace(session, metadata={**session.metadata, "origin": "automated", "origin_detail": "batch"})
+
+
 class AntigravitySourceAdapter(TrajectorySourceAdapter):
     def __init__(self, base_dir: str | None = None, *, account: TrajectoryAccessAccount | None = None) -> None:
         account = account or TrajectoryAccessAccount(
@@ -235,8 +272,13 @@ class AntigravitySourceAdapter(TrajectorySourceAdapter):
         # Each read needs the CLI's records, and checking whether they changed
         # globs every conversation folder; check once per pass, not per read.
         self._pass_index = None
+        # max_files bounds a person's conversations; batch runs get a separate
+        # share of the same size (see BATCH_MIN_CONVERSATIONS).
+        regular = batch_kept = 0
+        groups: dict[tuple[str, str], list[int]] = {}
+        batches: set[tuple[str, str]] = set()
         for _, ident, folders, transcript in by_recency:
-            if max_files > 0 and len(sessions) >= max_files:
+            if max_files > 0 and regular >= max_files:
                 break
             key_path = transcript or folders[0]
             signature = discovery_cache_signature(key_path, policy_key) if transcript else None
@@ -244,22 +286,41 @@ class AntigravitySourceAdapter(TrajectorySourceAdapter):
             if isinstance(cached, DiscoverySkip):
                 continue
             if cached is not None:
-                sessions.append(cached)
-                continue
-            try:
-                session = self._read(ident, folders, transcript)
-            except OSError:
-                # Deleted since it was listed: the pulse removes its own
-                # headless conversations when they finish. One vanished
-                # conversation must not fail every lookup in the pass.
-                continue
-            if session is None:
+                session = cached
+            else:
+                try:
+                    session = self._read(ident, folders, transcript)
+                except OSError:
+                    # Deleted since it was listed: the pulse removes its own
+                    # headless conversations when they finish. One vanished
+                    # conversation must not fail every lookup in the pass.
+                    continue
+                if session is None:
+                    if signature:
+                        discovery_cache_put(key_path, signature, SKIPPED)
+                    continue
                 if signature:
-                    discovery_cache_put(key_path, signature, SKIPPED)
-                continue
-            if signature:
-                discovery_cache_put(key_path, signature, session)
+                    discovery_cache_put(key_path, signature, session)
+            key = batch_key(session)
+            if key is not None:
+                members = groups.setdefault(key, [])
+                if key not in batches and len(members) + 1 >= BATCH_MIN_CONVERSATIONS:
+                    # Its earlier members were counted as a person's until now.
+                    batches.add(key)
+                    for position in members:
+                        sessions[position] = as_batch(sessions[position])
+                    regular -= len(members)
+                    batch_kept += len(members)
+                if key in batches:
+                    if max_files <= 0 or batch_kept < max_files:
+                        batch_kept += 1
+                        sessions.append(as_batch(session))
+                    continue
+                members.append(len(sessions))
+            regular += 1
             sessions.append(session)
+        if batches and self.account.is_origin_excluded("automated", "batch"):
+            sessions = [s for s in sessions if s.metadata.get("origin_detail") != "batch"]
         self._pass_index = None
         self._sessions = sorted(sessions, key=lambda s: s.updated_at, reverse=True)
         return self._sessions
