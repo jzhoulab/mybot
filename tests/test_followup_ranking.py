@@ -95,6 +95,23 @@ class FollowupRankingTest(unittest.TestCase):
         refs = [hit["source_ref"] for hit in self.index.search(query="prectx motif", limit=5, chunk_ids={b_id})]
         self.assertEqual(refs, ["claude:b"])
 
+    def test_a_chunk_matching_by_meaning_alone_counts_only_when_none_holds_the_words(self) -> None:
+        add_chunk(self.index, "claude:words", 0, "Notes", "USER: the prectx motif list")
+        add_chunk(self.index, "claude:meaning", 0, "Notes", "USER: deduplicate the sequence logos")
+        with self.index._connect() as conn:
+            ids = dict(conn.execute("SELECT source_ref, id FROM trajectory_chunks").fetchall())
+
+        def every_candidate_is_close(index, query, *, limit, candidate_rowids=None):
+            return [(rowid, 50.0) for rowid in sorted(candidate_rowids or [])]
+
+        with patch.object(TrajectoryChunkIndex, "_vector_scores", every_candidate_is_close):
+            both = self.index.search(query="prectx motif", limit=5, chunk_ids=set(ids.values()))
+            alone = self.index.search(query="prectx motif", limit=5, chunk_ids={ids["claude:meaning"]})
+        # A planner's guess finds chunks near the topic that hold none of the
+        # asked words; next to chunks that do, they would crowd the list.
+        self.assertEqual([hit["source_ref"] for hit in both], ["claude:words"])
+        self.assertEqual([hit["source_ref"] for hit in alone], ["claude:meaning"])
+
 
 class HyphenatedWordTest(unittest.TestCase):
     def test_a_hyphenated_word_matches_joined_or_by_its_parts(self) -> None:

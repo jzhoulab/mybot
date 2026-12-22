@@ -1048,7 +1048,9 @@ class TrajectoryChunkIndex:
 
         `chunk_ids` scores only those chunks (what follow-up queries found)
         against `query`, each one whether or not it would make the top of an
-        open search, so they rank by what was asked."""
+        open search, so they rank by what was asked. As in an open search, a
+        chunk matching by meaning alone counts only when none holds the
+        words."""
         mode = (mode or "hybrid").lower()
         eligible_ids = self._eligible_chunk_ids(after=after, before=before, source=source)
         only: set[int] | None = None
@@ -1066,7 +1068,7 @@ class TrajectoryChunkIndex:
                 scores.setdefault(rowid, {})["exact"] = max(scores.get(rowid, {}).get("exact", 0.0), score)
                 exact_rowids.add(rowid)
         if mode in {"hybrid", "vector", "semantic"}:
-            if mode == "hybrid" and exact_rowids and only is None:
+            if mode == "hybrid" and exact_rowids:
                 vector_candidates = exact_rowids
             elif eligible_ids is not None and len(eligible_ids) <= self._VECTOR_CANDIDATE_FILTER_MAX:
                 vector_candidates = eligible_ids
