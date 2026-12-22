@@ -12,7 +12,7 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterable
 
 from app.semantic_memory import EMBEDDING_PREFIX, QUERY_PREFIX, LocalEmbedder, cosine_similarity
 from sources.access import (
@@ -30,6 +30,7 @@ from sources.trajectory_lookup import (
     focus_query,
     generated_session_penalty,
     likely_trajectory_question,
+    matched_query_tokens,
     proximity_score,
     query_tokens,
     render_events,
@@ -1038,25 +1039,34 @@ class TrajectoryChunkIndex:
         before: str = "",
         source: str = "",
         intent_query: str = "",
+        chunk_ids: Iterable[int] | None = None,
     ) -> list[dict[str, Any]]:
         """`intent_query` is what the user asked when `query` is a follow-up
         built from it (a refinement or a planned query): what the user meant —
         recency, asking about mybot itself — is read from the user's words, so
-        a follow-up made from a hit's title cannot switch those on."""
+        a follow-up made from a hit's title cannot switch those on.
+
+        `chunk_ids` scores only those chunks (what follow-up queries found)
+        against `query`, each one whether or not it would make the top of an
+        open search, so they rank by what was asked."""
         mode = (mode or "hybrid").lower()
         eligible_ids = self._eligible_chunk_ids(after=after, before=before, source=source)
+        only: set[int] | None = None
+        if chunk_ids is not None:
+            only = {int(rowid) for rowid in chunk_ids}
+            eligible_ids = only if eligible_ids is None else eligible_ids & only
         if eligible_ids is not None and not eligible_ids:
             return []
         scores: dict[int, dict[str, float]] = {}
         exact_rowids: set[int] = set()
         if mode in {"hybrid", "exact", "fts", "lexical"}:
-            for rowid, score in self._exact_scores(query, limit=exact_limit):
+            for rowid, score in self._exact_scores(query, limit=exact_limit if only is None else len(only), rowids=only):
                 if eligible_ids is not None and rowid not in eligible_ids:
                     continue
                 scores.setdefault(rowid, {})["exact"] = max(scores.get(rowid, {}).get("exact", 0.0), score)
                 exact_rowids.add(rowid)
         if mode in {"hybrid", "vector", "semantic"}:
-            if mode == "hybrid" and exact_rowids:
+            if mode == "hybrid" and exact_rowids and only is None:
                 vector_candidates = exact_rowids
             elif eligible_ids is not None and len(eligible_ids) <= self._VECTOR_CANDIDATE_FILTER_MAX:
                 vector_candidates = eligible_ids
@@ -1064,7 +1074,7 @@ class TrajectoryChunkIndex:
                 vector_candidates = None
             for rowid, score in self._vector_scores(
                 query,
-                limit=vector_limit,
+                limit=vector_limit if only is None else len(eligible_ids),
                 candidate_rowids=vector_candidates,
             ):
                 if eligible_ids is not None and rowid not in eligible_ids:
@@ -1602,22 +1612,28 @@ class TrajectoryChunkIndex:
             ).fetchall()
         return {str(row[0]) for row in rows}
 
-    def _exact_scores(self, query: str, *, limit: int) -> list[tuple[int, float]]:
+    def _exact_scores(self, query: str, *, limit: int, rowids: set[int] | None = None) -> list[tuple[int, float]]:
+        """`rowids` limits the lookups to those chunks."""
         focused = focus_query(query)
         literal = focused.lower()
         scores: dict[int, float] = {}
+        only = ""
+        only_args: tuple[str, ...] = ()
+        if rowids is not None:
+            only = " AND rowid IN (SELECT value FROM json_each(?))"
+            only_args = (json.dumps(sorted(rowids)),)
         with self._connect() as conn:
             for phrase_query in fts_phrase_queries(query):
                 try:
                     rows = conn.execute(
-                        """
+                        f"""
                         SELECT rowid, bm25(trajectory_chunks_fts) AS rank, text
                         FROM trajectory_chunks_fts
-                        WHERE trajectory_chunks_fts MATCH ?
+                        WHERE trajectory_chunks_fts MATCH ?{only}
                         ORDER BY rank
                         LIMIT ?
                         """,
-                        (phrase_query, limit),
+                        (phrase_query, *only_args, limit),
                     ).fetchall()
                 except sqlite3.OperationalError:
                     rows = []
@@ -1628,7 +1644,13 @@ class TrajectoryChunkIndex:
                     scores[row["rowid"]] = max(scores.get(row["rowid"], 0.0), score)
 
             if literal and needs_literal_fallback(query):
-                rows = self._literal_rows(conn, literal, limit)
+                if rowids is None:
+                    rows = self._literal_rows(conn, literal, limit)
+                else:
+                    rows = [row for row in conn.execute(
+                        "SELECT id, text FROM trajectory_chunks WHERE id IN (SELECT value FROM json_each(?))",
+                        only_args,
+                    ).fetchall() if literal in str(row["text"] or "").lower()]
                 for row in rows:
                     count = row["text"].lower().count(literal)
                     scores[row["id"]] = max(scores.get(row["id"], 0.0), 100.0 + min(count, 5) * 10.0)
@@ -1645,21 +1667,21 @@ class TrajectoryChunkIndex:
                 for lookup in lookups:
                     try:
                         rows = conn.execute(
-                            """
+                            f"""
                             SELECT rowid, bm25(trajectory_chunks_fts) AS rank, text
                             FROM trajectory_chunks_fts
-                            WHERE trajectory_chunks_fts MATCH ?
+                            WHERE trajectory_chunks_fts MATCH ?{only}
                             ORDER BY rank
                             LIMIT ?
                             """,
-                            (lookup, limit),
+                            (lookup, *only_args, limit),
                         ).fetchall()
                     except sqlite3.OperationalError:
                         continue
                     for row in rows:
                         bm25_score = 50.0 / (1.0 + abs(float(row["rank"])))
                         token_list = text_tokens(str(row["text"] or ""))
-                        matched = set(tokens) & set(token_list)
+                        matched = matched_query_tokens(tokens, token_list)
                         if not (token_match_is_strong_enough(tokens, matched)
                                 or rare_match_is_strong_enough(tokens, matched, rare)):
                             continue

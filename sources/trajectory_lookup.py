@@ -167,6 +167,24 @@ def text_tokens(text: str) -> list[str]:
     return tokens
 
 
+def matched_query_tokens(tokens: list[str], token_list: list[str]) -> set[str]:
+    """The query's words a text holds (`token_list` from text_tokens). A
+    hyphenated word ("clean-up", "300-motif") also counts when the text
+    writes it joined ("cleanup") or holds each of its parts of 3+
+    characters: FTS splits words at hyphens and finds the text by its parts,
+    and a long hyphenated word is an anchor, so requiring the hyphenated
+    spelling threw away every chunk that spells it another way."""
+    present = set(token_list)
+    matched = set(tokens) & present
+    for token in tokens:
+        if token in matched or "-" not in token.strip("-"):
+            continue
+        parts = [part for part in token.split("-") if len(part) >= 3]
+        if token.replace("-", "") in present or (parts and all(part in present for part in parts)):
+            matched.add(token)
+    return matched
+
+
 def anchor_tokens(tokens: list[str]) -> set[str]:
     return {
         token
@@ -601,7 +619,7 @@ def score_text(*, text: str, title: str, cwd: str, query: str, tokens: list[str]
     if phrase_matched:
         score += 80.0
         match_kind = "phrase"
-    matched_tokens = set(tokens) & set(token_list)
+    matched_tokens = matched_query_tokens(tokens, token_list)
     if not token_match_is_strong_enough(tokens, matched_tokens, phrase_matched=phrase_matched):
         return (candidate_boost, "candidate") if candidate_boost else (0.0, "none")
     distinct_matches = 0

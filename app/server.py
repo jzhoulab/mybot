@@ -3122,7 +3122,10 @@ class AppState:
         before: str = "",
         source_filter: str = "",
         intent_query: str = "",
+        chunk_ids_out: set[int] | None = None,
     ) -> list[dict[str, Any]]:
+        """`chunk_ids_out` collects the id of every chunk the index lookups
+        found, not just each session's best one."""
         channel_limit = max(limit * 2, self.config.trajectory_search_limit, 8)
         after_key, before_key = date_filter_keys(after, before)
         source_filter = (source_filter or "").strip().lower()
@@ -3165,6 +3168,9 @@ class AppState:
                 for match in index_matches:
                     if not self.source_allowed_by_visibility(match):
                         continue
+                    chunk_id = (match.get("metadata") or {}).get("chunk_id")
+                    if chunk_ids_out is not None and chunk_id:
+                        chunk_ids_out.add(int(chunk_id))
                     match["_chunk_index"] = True
                     match["_local_lookup"] = float(match.get("score") or 0.0) >= LOCAL_LOOKUP_PRIORITY_THRESHOLD
                     merge_trajectory_source(by_ref, match, query=query, channel=f"index:{mode}")
@@ -3490,6 +3496,45 @@ class AppState:
                         else {**item, "match_score": raw_match_score(item) * 0.35} for item in kept]
             return sort_trajectory_sources(kept, query=query, limit=limit_to)
 
+        # Follow-up queries (a hit's title or folder, or the planner's) find
+        # chunks; what was asked ranks them. Scored by its own words, a
+        # follow-up made from a session's title matches that title in every
+        # chunk of the session (and of sessions with the same title), and a
+        # planned query that drifts lifts whatever it drifted to: both
+        # outranked the sessions holding the words asked for. With a
+        # conversation as context the asked words can be too vague to rank
+        # by ("what did we decide?"), so the planner's own scores stand.
+        followup_channels: dict[int, set[str]] = {}
+        followups_ranked: set[int] = set()
+
+        def rank_followups() -> None:
+            pending = set(followup_channels) - followups_ranked
+            if not pending:
+                return
+            followups_ranked.update(pending)
+            started = time.monotonic()
+            hits = self.trajectory_chunk_index.search(
+                query=query, limit=len(pending), mode="hybrid", after=after, before=before,
+                source=source_filter, chunk_ids=pending,
+            )
+            kept = 0
+            for hit in hits:
+                if not self.source_allowed_by_visibility(hit):
+                    continue
+                kept += 1
+                chunk_id = int((hit.get("metadata") or {}).get("chunk_id") or 0)
+                hit["_chunk_index"] = True
+                hit["_local_lookup"] = float(hit.get("score") or 0.0) >= LOCAL_LOOKUP_PRIORITY_THRESHOLD
+                hit["_retrieval_channels"] = sorted(followup_channels.get(chunk_id, set()))
+                merge_trajectory_source(combined_by_ref, hit, query=query, channel="")
+            if trace is not None:
+                trace.append({"stage": "rank_followups", "query": query, "chunks": len(pending),
+                              "hits": kept, "seconds": round(time.monotonic() - started, 2)})
+
+        def note_followups(found: set[int], channel: str) -> None:
+            for chunk_id in found:
+                followup_channels.setdefault(chunk_id, set()).add(channel)
+
         def refinement_seeds(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
             own_left_out = [item for item in candidates if trajectory_source_ref(item) not in exclude_refs]
             on_topic = [item for item in own_left_out if not rare_refs or trajectory_source_ref(item) in rare_refs]
@@ -3531,7 +3576,8 @@ class AppState:
             if discovered is not None:
                 discovered.extend(variants)
             for step_index, variant in enumerate(variants[1:], start=1):
-                step_matches = self.collect_trajectory_candidates(
+                found: set[int] = set()
+                self.collect_trajectory_candidates(
                     query=variant,
                     actor_id=actor_id,
                     memory_scope=memory_scope,
@@ -3539,7 +3585,7 @@ class AppState:
                     limit=max(limit * 2, self.config.trajectory_search_limit, 8),
                     seed_sources=None,
                     include_semantic=False,
-                    include_lexical=not status_query,
+                    include_lexical=False,
                     include_local=False,
                     include_index=True,
                     index_modes=("exact", "hybrid"),
@@ -3549,9 +3595,10 @@ class AppState:
                     before=before,
                     source_filter=source_filter,
                     intent_query=query,
+                    chunk_ids_out=found,
                 )
-                for match in step_matches:
-                    merge_trajectory_source(combined_by_ref, match, query=query, channel=f"refine:{step_index}")
+                note_followups(found, f"refine:{step_index}")
+            rank_followups()
 
         # LLM-driven planner: when heuristics still leave results weak, ask the
         # model for precise queries and iterate until satisfying or budget spent.
@@ -3594,6 +3641,7 @@ class AppState:
                 if discovered is not None:
                     discovered.extend(planned)
                 for step_index, variant in enumerate(planned, start=1):
+                    planned_found: set[int] = set()
                     step_matches = self.collect_trajectory_candidates(
                         query=variant,
                         actor_id=actor_id,
@@ -3601,8 +3649,8 @@ class AppState:
                         target_user_id=target_user_id,
                         limit=max(limit * 2, self.config.trajectory_search_limit, 8),
                         seed_sources=None,
-                        include_semantic=True,
-                        include_lexical=not status_query,
+                        include_semantic=bool(context),
+                        include_lexical=bool(context) and not status_query,
                         include_local=False,
                         include_index=True,
                         index_modes=("exact", "hybrid"),
@@ -3612,11 +3660,16 @@ class AppState:
                         before=before,
                         source_filter=source_filter,
                         intent_query=query,
+                        chunk_ids_out=planned_found,
                     )
-                    for match in step_matches:
-                        merge_trajectory_source(
-                            combined_by_ref, match, query=query, channel=f"planner:{rounds + 1}"
-                        )
+                    if context:
+                        for match in step_matches:
+                            merge_trajectory_source(
+                                combined_by_ref, match, query=query, channel=f"planner:{rounds + 1}"
+                            )
+                    else:
+                        note_followups(planned_found, f"planner:{rounds + 1}")
+                rank_followups()
                 current = ranked(max(limit * 2, self.config.trajectory_search_limit, 8))
                 after_top = trajectory_rank_score(current[0], query=query) if current else 0.0
                 rounds += 1
