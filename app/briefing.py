@@ -107,8 +107,11 @@ class BriefingRunner:
         # Each engine uses its strongest model by default.
         self.model = {
             "gpt": lambda: _env("BRIEFING_GPT_MODEL", "gpt-6-astra"),
-            "antigravity": lambda: _env("BRIEFING_ANTIGRAVITY_MODEL", "gemini-4-hydrogen"),
+            "antigravity": lambda: _env("BRIEFING_ANTIGRAVITY_MODEL", "gemini-4-neon"),
         }.get(engine, lambda: _env("BRIEFING_MODEL", "fable"))()
+        # Antigravity runs every stage at one effort: Neon at its top, xhigh,
+        # by default (BRIEFING_ANTIGRAVITY_EFFORT overrides it).
+        self.antigravity_effort = _env("BRIEFING_ANTIGRAVITY_EFFORT", "xhigh") if engine == "antigravity" else ""
         self.web_research = _env_bool("BRIEFING_WEB_RESEARCH", True)
         self.max_workstreams = int(_env("BRIEFING_MAX_WORKSTREAMS", "6"))
         self.parallel = int(_env("BRIEFING_PARALLEL_ANALYSTS", "3"))
@@ -435,7 +438,7 @@ class BriefingRunner:
                 prompt=f"{system}\n\n---\n\n{message}",
                 tool_env=tool_env,
                 model=self.model,
-                effort=effort,
+                effort=self.antigravity_effort or effort,
                 cwd=self.state.config.codex_cwd,
                 timeout=self.agent_timeout,
             )
