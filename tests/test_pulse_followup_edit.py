@@ -30,17 +30,18 @@ class FollowUpEditTest(unittest.TestCase):
                 {"conversation": "conv-1", **live["conv-1"], "title": "Some work", "cwd": str(root)}]),
             mock.patch.object(briefing, "source_session", lambda db, ref: source if ref.startswith("claude:aaaa") else None),
             mock.patch.object(briefing.BriefingRunner, "_hopa", staticmethod(self._hopa)),
+            mock.patch.object(briefing.BriefingRunner, "_hop_send", staticmethod(self._hop_send)),
         ]
         for p in self.patches:
             p.start()
 
     def _hopa(self, args, *, timeout):
-        if args[1] == "hop_list_terminals":
-            return {"terminals": []}
-        if args[1] == "hop_attach_terminal":
-            return {"ok": True, "id": json.loads(args[2])["internalName"]}
         self.calls.append((args[1], json.loads(args[2])))
         return {"ok": True, "terminal_id": "t-new"}
+
+    def _hop_send(self, session, message):
+        self.calls.append(("hop send", {"session": session, "data": message}))
+        return {"ok": True}
 
     def tearDown(self):
         for p in self.patches:
@@ -62,6 +63,7 @@ class FollowUpEditTest(unittest.TestCase):
         self.assertEqual(spawn[0], "hopx_spawn_agent")
         self.assertIn("--resume aaaaaaaa-1111", spawn[1]["command"])
         self.assertIn("Edited task", send[1]["data"])
+        self.assertTrue(send[1]["data"].startswith("[mybot] "))  # a new agent's first prompt is tagged
         saved = json.loads(self.path.read_text())["actions"][0]
         self.assertEqual(saved["prompt_edited"], "Edited task")
         self.assertIn("Edited task", (briefing.PULSE_TASK_DIR / "2026-10-29-claude-o1.md").read_text())
@@ -72,7 +74,7 @@ class FollowUpEditTest(unittest.TestCase):
 
     def test_live_target_gets_pointer_and_resend_is_allowed(self):
         self.runner.follow_up("2026-10-29", "o1", target="live:s_live")
-        self.assertEqual(self.calls[0][1]["terminal_id"], "s_live")
+        self.assertEqual(self.calls[0], ("hop send", {"session": "s_live", "data": self.calls[0][1]["data"]}))
         self.assertIn("2026-10-29-claude-o1.md", self.calls[0][1]["data"])
         again = self.runner.follow_up("2026-10-29", "o1")
         self.assertTrue(again.get("already"))
@@ -105,17 +107,13 @@ class AutoSendTest(unittest.TestCase):
         self.patches = [
             mock.patch.object(briefing, "PULSE_TASK_DIR", root / "tasks"),
             mock.patch.object(briefing, "hop_agent_sessions", lambda: live),
-            mock.patch.object(briefing.BriefingRunner, "_hopa", staticmethod(self._hopa)),
+            mock.patch.object(briefing.BriefingRunner, "_hop_send", staticmethod(self._hop_send)),
         ]
         for p in self.patches:
             p.start()
 
-    def _hopa(self, args, *, timeout):
-        if args[1] == "hop_list_terminals":
-            # Two terminals on s_a: the newest is used. None on s_b.
-            return {"terminals": [{"id": "t_old", "sessionName": "s_a", "createdAt": "2026-11-14"},
-                                  {"id": "t_new", "sessionName": "s_a", "createdAt": "2026-11-15"}]}
-        self.calls.append(json.loads(args[2]))
+    def _hop_send(self, session, message):
+        self.calls.append({"session": session, "data": message})
         return {"ok": True}
 
     def tearDown(self):
@@ -133,7 +131,7 @@ class AutoSendTest(unittest.TestCase):
         ]
         sent = self.runner.send_to_live_sessions("2026-11-15", actions)
         self.assertEqual(len(self.calls), 1)
-        self.assertEqual(self.calls[0]["terminal_id"], "t_new")
+        self.assertEqual(self.calls[0]["session"], "s_a")
         self.assertIn("2 items", self.calls[0]["data"])
         self.assertNotIn("\n", self.calls[0]["data"])
         self.assertEqual(sent, {"alpha": {"ok": True, "items": ["o1", "a1"]}})
@@ -194,3 +192,27 @@ class OneRouteTest(FollowUpEditTest):
                                        briefing.hop_agent_sessions(), None, "claude")
         self.assertEqual(route["target"], "live:s_live")  # the agent's guess is still open
         self.assertIn("“guess” (open now)", route["destination"])
+
+
+class HopSendTest(unittest.TestCase):
+    """mybot messages a session with `hop send --app mybot`, as a script and
+    not as any session, so hop tags it [mybot]."""
+
+    def test_command_and_results(self):
+        seen = {}
+
+        def run(cmd, **kw):
+            seen.update(cmd=cmd, env=kw["env"])
+            return types.SimpleNamespace(returncode=0, stdout="\x1b[32mQueued for s_a: hop types it when its turn ends (cb_1).\x1b[0m\n", stderr="")
+
+        with mock.patch.dict("os.environ", {"HOP_SESSION": "s_here", "HOP_TERMINAL_ID": "t1"}), \
+                mock.patch("subprocess.run", run):
+            result = briefing.BriefingRunner._hop_send("s_a", "From mybot's morning pulse")
+        self.assertEqual(seen["cmd"][1:], ["send", "--app", "mybot", "s_a", "From mybot's morning pulse"])
+        self.assertNotIn("HOP_SESSION", seen["env"])
+        self.assertNotIn("HOP_TERMINAL_ID", seen["env"])
+        self.assertEqual(result, {"ok": True, "status": "Queued for s_a: hop types it when its turn ends (cb_1)."})
+        refused = types.SimpleNamespace(returncode=1, stdout="", stderr="s_a doesn't take messages from agents.")
+        with mock.patch("subprocess.run", lambda cmd, **kw: refused):
+            self.assertEqual(briefing.BriefingRunner._hop_send("s_a", "x"),
+                             {"ok": False, "error": "s_a doesn't take messages from agents."})

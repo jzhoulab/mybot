@@ -83,6 +83,10 @@ def _fmt_local(iso: str) -> str:
         return iso[:16]
 
 
+# How mybot's messages into hop sessions are tagged: hop starts each with
+# [mybot], and its Answers view keeps them apart from what the owner typed.
+HOP_APP = "mybot"
+
 ENGINE_LABELS = {"claude": "Claude", "gpt": "GPT", "antigravity": "Antigravity"}
 # The hop agent each engine's follow-ups open in.
 ENGINE_AGENTS = {"claude": "claude", "gpt": "codex", "antigravity": "antigravity"}
@@ -1086,7 +1090,8 @@ class BriefingRunner:
         if not spawn.get("ok"):
             raise RuntimeError(f"hop spawn failed: {spawn}")
         terminal = str(spawn.get("terminal_id") or name)
-        first = f"(Follow-up launched from mybot's morning pulse, {date}.)\n\n" + text
+        # Tagged, as hop asks of words no person typed: it starts with [mybot].
+        first = f"[{HOP_APP}] Follow-up launched from mybot's morning pulse, {date}.\n\n" + text
         sent = self._hopa(["tool", "hopx_send_and_wait", json.dumps({
             "terminal_id": terminal, "data": first, "press_enter": True, "wait": False,
         })], timeout=60)
@@ -1138,21 +1143,27 @@ class BriefingRunner:
         return sent
 
     def _send_to_session(self, internal: str, message: str) -> dict[str, Any]:
-        """Type one line into a live hop session and submit it. hop writes to
-        terminals, not sessions: a session nobody has attached to has none
-        ("Terminal not found"), and one with several is ambiguous. Use its
-        newest terminal, or attach one."""
-        listing = self._hopa(["tool", "hop_list_terminals", "{}"], timeout=30)
-        terminals = listing if isinstance(listing, list) else (listing.get("terminals") or [])
-        mine = sorted((t for t in terminals if isinstance(t, dict) and t.get("sessionName") == internal),
-                      key=lambda t: str(t.get("createdAt") or ""))
-        terminal = str(mine[-1].get("id") or "") if mine else ""
-        if not terminal:
-            attached = self._hopa(["tool", "hop_attach_terminal", json.dumps({"internalName": internal})], timeout=30)
-            terminal = str(attached.get("id") or "") if attached.get("ok") else ""
-        return self._hopa(["tool", "hopx_send_and_wait", json.dumps({
-            "terminal_id": terminal or internal, "data": message, "press_enter": True, "wait": False,
-        })], timeout=60)
+        """Message the agent in a live hop session. `hop send` types it now if
+        the agent is free, else when its turn ends, and starts it with
+        [mybot] so no one takes it for the owner's own words."""
+        return self._hop_send(internal, message)
+
+    @staticmethod
+    def _hop_send(session: str, message: str) -> dict[str, Any]:
+        import subprocess
+
+        hop = os.environ.get("HOP_COMMAND") or "hop"
+        # Not as a session (see _hopa): hop then labels it with --app.
+        env = {k: v for k, v in os.environ.items() if k not in ("HOP_SESSION", "HOP_TERMINAL_ID")}
+        try:
+            proc = subprocess.run([hop, "send", "--app", HOP_APP, session, message], capture_output=True,
+                                  text=True, timeout=60, env=env, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "error": str(exc)}
+        said = re.sub(r"\x1b\[[0-9;]*m", "", f"{proc.stdout or ''}{proc.stderr or ''}").strip()
+        if proc.returncode == 0:
+            return {"ok": True, "status": said[:300]}
+        return {"ok": False, "error": said[:500] or f"hop send exited {proc.returncode}"}
 
     @staticmethod
     def _hopa(args: list[str], *, timeout: int) -> dict[str, Any]:
