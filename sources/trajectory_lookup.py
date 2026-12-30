@@ -603,7 +603,19 @@ def snippets_for_query(text: str, query: str, *, limit: int = 3, width: int = 90
         return sum(1 for token in token_set if token in lowered)
 
     candidates.sort(key=lambda snippet: coverage(snippet) * 40 + snippet_quality(snippet), reverse=True)
-    return candidates[:limit]
+    # Neighbouring matches give nearly the same window, a few words over: the
+    # next one kept must show at least half a window of new text.
+    kept: list[str] = []
+    starts: list[int] = []
+    for snippet in candidates:
+        start = text.find(snippet[3:-3] if len(snippet) > 6 else snippet)
+        if any(abs(start - other) < width // 2 for other in starts):
+            continue
+        kept.append(snippet)
+        starts.append(start)
+        if len(kept) >= limit:
+            break
+    return kept
 
 
 def score_text(*, text: str, title: str, cwd: str, query: str, tokens: list[str], candidate_boost: float) -> tuple[float, str]:

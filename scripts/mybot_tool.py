@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -101,9 +102,50 @@ def post_json(base_url: str, path: str, payload: dict[str, Any]) -> dict[str, An
     return parsed
 
 
+def hop_antigravity_conversation() -> str:
+    """Antigravity names no conversation in its environment, but hop records
+    the one each of its rooms is running."""
+    room = os.environ.get("HOP_SESSION", "")
+    if not room or "/" in room:
+        return ""
+    home = os.environ.get("HOP_HOME") or os.path.expanduser("~/.hop2")
+    try:
+        with open(os.path.join(home, "claude-sessions", f"{room}.agy"), encoding="utf-8") as handle:
+            return str(json.load(handle).get("sessionId") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def calling_agent() -> str:
+    """The agent whose process this runs under: claude, codex, antigravity,
+    or "". Its environment can't tell: a room started from another agent's
+    shell inherits that agent's variables, stale conversation id included."""
+    names = {"claude": "claude", "codex": "codex", "agy": "antigravity"}
+    try:
+        listing = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    table = {}
+    for line in listing.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+            table[int(fields[0])] = (int(fields[1]), os.path.basename(fields[2].strip()))
+    pid = os.getppid()
+    for _ in range(40):
+        if pid not in table:
+            return ""
+        pid, name = table[pid]
+        if name in names:
+            return names[name]
+    return ""
+
+
 def reporter_identity() -> dict[str, str]:
     """Who is reporting, so the maintainer can read the conversation."""
-    if os.environ.get("CLAUDE_CODE_SESSION_ID"):
+    if calling_agent() == "antigravity":
+        ident = hop_antigravity_conversation()
+        agent, conversation = "antigravity", f"antigravity:{ident}" if ident else ""
+    elif os.environ.get("CLAUDE_CODE_SESSION_ID"):
         agent, conversation = "claude", f"claude:{os.environ['CLAUDE_CODE_SESSION_ID']}"
     elif os.environ.get("CODEX_THREAD_ID"):
         agent, conversation = "codex", f"codex:{os.environ['CODEX_THREAD_ID']}"
@@ -449,6 +491,9 @@ def main() -> int:
     trajectory_search.add_argument("-q", "--query", required=True)
     trajectory_search.add_argument("--limit", type=int, default=5)
     trajectory_search.add_argument("--trace", action="store_true")
+    trajectory_search.add_argument("--depth", choices=("fast", "refine", "deep"), default="deep",
+                                   help="fast: one lookup; refine: also follow up on its hits; "
+                                        "deep: also have a model plan more queries when results are weak")
     trajectory_search.add_argument("--after", default="", help="Only sessions updated on/after this ISO date (YYYY-MM-DD)")
     trajectory_search.add_argument("--before", default="", help="Only sessions updated on/before this ISO date (YYYY-MM-DD)")
     trajectory_search.add_argument("--source", default="", help="Restrict to one source: codex, claude or antigravity")
@@ -511,7 +556,8 @@ def main() -> int:
         return 0
 
     if args.command == "trajectory-search":
-        payload.update({"query": args.query, "limit": args.limit, "return_trace": bool(args.trace), "compact": True})
+        payload.update({"query": args.query, "limit": args.limit, "return_trace": bool(args.trace), "compact": True,
+                        "depth": args.depth})
         if args.after:
             payload["after"] = args.after
         if args.before:

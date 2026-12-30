@@ -346,6 +346,10 @@ COMPACT_MATCH_METADATA_KEYS = (
 )
 
 
+# A search asks for an index refresh at most this often.
+REQUEST_REFRESH_GAP_SECONDS = 60.0
+
+
 def compact_trajectory_match(match: dict[str, Any]) -> dict[str, Any]:
     metadata = match.get("metadata") if isinstance(match.get("metadata"), dict) else {}
     compact: dict[str, Any] = {
@@ -367,6 +371,7 @@ def compact_trajectory_match(match: dict[str, Any]) -> dict[str, Any]:
     snippets = [normalize_text(str(snippet), 700) for snippet in (match.get("snippets") or [])[:3]]
     if snippets:
         compact["snippets"] = snippets
+        compact.pop("text_preview")  # the chunk's opening: its header, or the same text again
     return {key: value for key, value in compact.items() if value not in (None, "", [], {})}
 
 
@@ -2675,23 +2680,20 @@ class AppState:
         loop and startup pass blocking=True."""
         if blocking:
             return self._refresh_index_if_stale()
-        freshness = self.trajectory_chunk_index.freshness()
-        if not self.config.trajectory_index_autobuild or not freshness.get("stale"):
-            return {"rebuilt": False, "freshness": freshness}
-        indexed_age = freshness.get("indexed_age_seconds")
-        min_interval = max(0, self.config.trajectory_index_autobuild_min_interval_seconds)
-        if isinstance(indexed_age, (int, float)) and indexed_age < min_interval:
-            return {
-                "rebuilt": False,
-                "deferred": True,
-                "freshness": freshness,
-                "min_interval_seconds": min_interval,
-            }
-        if not self.trajectory_index_maintenance_lock.locked():
-            threading.Thread(
-                target=self._refresh_index_quietly, name="index-refresh", daemon=True
-            ).start()
-        return {"rebuilt": False, "deferred": True, "background": True, "freshness": freshness}
+        # Whether anything changed takes a scan of every transcript folder, so
+        # that is the background's job too, and only once a while: agents
+        # search in bursts.
+        now = time.monotonic()
+        started = getattr(self, "_request_refresh_at", None)
+        if (
+            not self.config.trajectory_index_autobuild
+            or self.trajectory_index_maintenance_lock.locked()
+            or (started is not None and now - started < REQUEST_REFRESH_GAP_SECONDS)
+        ):
+            return {"rebuilt": False, "deferred": True}
+        self._request_refresh_at = now
+        threading.Thread(target=self._refresh_index_quietly, name="index-refresh", daemon=True).start()
+        return {"rebuilt": False, "deferred": True, "background": True}
 
     def _refresh_index_if_stale(self) -> dict[str, Any]:
         """Check and refresh under the lock: one freshness scan, not two."""
@@ -3448,8 +3450,11 @@ class AppState:
         before: str = "",
         source_filter: str = "",
         exclude_refs: set[str] | frozenset[str] = frozenset(),
+        depth: str = "deep",
     ) -> list[dict[str, Any]]:
-        """`exclude_refs`: the asking agent's own conversation, which holds
+        """`depth`: "fast" is the first lookup alone, "refine" adds follow-ups
+        made from its hits, "deep" also asks a model for better queries when
+        the results look weak. `exclude_refs`: the asking agent's own conversation, which holds
         the query verbatim; it seeds neither refinements nor the planner."""
         search_started = time.monotonic()
         if trace is not None:
@@ -3577,7 +3582,7 @@ class AppState:
             needs_iteration = self.trajectory_search_needs_iteration(query, initial)
 
         prior_queries = [query]
-        if needs_iteration:
+        if needs_iteration and (depth != "fast" or not initial):
             variants = self.trajectory_refinement_queries(query=query, candidates=refinement_seeds(initial))
             prior_queries = list(dict.fromkeys(prior_queries + variants))
             if discovered is not None:
@@ -3595,7 +3600,7 @@ class AppState:
                     include_lexical=False,
                     include_local=False,
                     include_index=True,
-                    index_modes=("exact", "hybrid"),
+                    index_modes=("hybrid",),  # holds the exact matches too
                     trace=trace,
                     stage=f"refine:{step_index}",
                     after=after,
@@ -3610,7 +3615,7 @@ class AppState:
         # LLM-driven planner: when heuristics still leave results weak, ask the
         # model for precise queries and iterate until satisfying or budget spent.
         current = ranked(max(limit * 2, self.config.trajectory_search_limit, 8))
-        if self.config.trajectory_query_planner:
+        if self.config.trajectory_query_planner and (depth == "deep" or not current):
             rounds = 0
             max_rounds = max(0, self.config.trajectory_query_planner_max_rounds)
             engage = self._planner_should_engage(query=query, context=context, current=current)
@@ -3660,7 +3665,7 @@ class AppState:
                         include_lexical=bool(context) and not status_query,
                         include_local=False,
                         include_index=True,
-                        index_modes=("exact", "hybrid"),
+                        index_modes=("hybrid",),
                         trace=trace,
                         stage=f"planner:{rounds + 1}:{step_index}",
                         after=after,
@@ -5711,6 +5716,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             before=before,
             source_filter=source_filter,
             exclude_refs=exclude_refs,
+            depth=str(body.get("depth") or "deep"),
         )
         excluded = [match for match in matches if match.get("source_ref") in exclude_refs]
         matches = [match for match in matches if match.get("source_ref") not in exclude_refs][:limit]

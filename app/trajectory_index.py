@@ -1062,7 +1062,8 @@ class TrajectoryChunkIndex:
         scores: dict[int, dict[str, float]] = {}
         exact_rowids: set[int] = set()
         if mode in {"hybrid", "exact", "fts", "lexical"}:
-            for rowid, score in self._exact_scores(query, limit=exact_limit if only is None else len(only), rowids=only):
+            for rowid, score in self._exact_scores(query, limit=exact_limit if only is None else len(only),
+                                                 rowids=only, follow_up=bool(intent_query)):
                 if eligible_ids is not None and rowid not in eligible_ids:
                     continue
                 scores.setdefault(rowid, {})["exact"] = max(scores.get(rowid, {}).get("exact", 0.0), score)
@@ -1614,8 +1615,11 @@ class TrajectoryChunkIndex:
             ).fetchall()
         return {str(row[0]) for row in rows}
 
-    def _exact_scores(self, query: str, *, limit: int, rowids: set[int] | None = None) -> list[tuple[int, float]]:
-        """`rowids` limits the lookups to those chunks."""
+    def _exact_scores(self, query: str, *, limit: int, rowids: set[int] | None = None,
+                      follow_up: bool = False) -> list[tuple[int, float]]:
+        """`rowids` limits the lookups to those chunks. A `follow_up` query
+        (often a hit's whole title) skips the substring scan, which reads up
+        to 5,000 chunks: its words and phrases already find candidates."""
         focused = focus_query(query)
         literal = focused.lower()
         scores: dict[int, float] = {}
@@ -1629,7 +1633,7 @@ class TrajectoryChunkIndex:
                 try:
                     rows = conn.execute(
                         f"""
-                        SELECT rowid, bm25(trajectory_chunks_fts) AS rank, text
+                        SELECT rowid, bm25(trajectory_chunks_fts) AS rank
                         FROM trajectory_chunks_fts
                         WHERE trajectory_chunks_fts MATCH ?{only}
                         ORDER BY rank
@@ -1645,7 +1649,7 @@ class TrajectoryChunkIndex:
                     score = phrase_bonus + bm25_score
                     scores[row["rowid"]] = max(scores.get(row["rowid"], 0.0), score)
 
-            if literal and needs_literal_fallback(query):
+            if literal and not follow_up and needs_literal_fallback(query):
                 if rowids is None:
                     rows = self._literal_rows(conn, literal, limit)
                 else:
@@ -1661,6 +1665,8 @@ class TrajectoryChunkIndex:
             if match_query:
                 tokens = query_tokens(query)
                 rare = rare_query_tokens(conn, tokens)
+                # Rank first, then read the text of the winners: selected
+                # together, SQLite reads every matching chunk's text to sort.
                 # The rare words get their own lookup, so the chunks holding
                 # them are candidates even when common words fill the OR query.
                 lookups = [match_query]
@@ -1670,11 +1676,16 @@ class TrajectoryChunkIndex:
                     try:
                         rows = conn.execute(
                             f"""
-                            SELECT rowid, bm25(trajectory_chunks_fts) AS rank, text
-                            FROM trajectory_chunks_fts
-                            WHERE trajectory_chunks_fts MATCH ?{only}
-                            ORDER BY rank
-                            LIMIT ?
+                            SELECT best.rowid, best.rank, body.text
+                            FROM (
+                                SELECT rowid, bm25(trajectory_chunks_fts) AS rank
+                                FROM trajectory_chunks_fts
+                                WHERE trajectory_chunks_fts MATCH ?{only}
+                                ORDER BY rank
+                                LIMIT ?
+                            ) AS best
+                            CROSS JOIN trajectory_chunks_fts AS body ON body.rowid = best.rowid
+                            ORDER BY best.rank
                             """,
                             (lookup, *only_args, limit),
                         ).fetchall()
