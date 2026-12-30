@@ -33,12 +33,17 @@ of it.
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 import re
+import sys
+import threading
+import time
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from typing import Any, Iterable, Iterator
 from urllib.parse import unquote, urlparse
 
 from .access import TrajectoryAccessAccount
@@ -52,6 +57,7 @@ from .common import (
     discovery_cache_signature,
     is_real_user_text,
     iter_bounded_jsonl_lines,
+    iter_complete_jsonl_lines,
     make_detailed_summary,
     make_short_summary,
     parse_timestamp,
@@ -75,25 +81,41 @@ BATCH_PROMPT_CHARS = 80
 BATCH_MAX_TURNS = 3
 _STEP_CLOCK_RE = re.compile(r"^(?:Created|Completed) At: .*\n?", re.M)
 _index_cache: dict[str, tuple[list, dict]] = {}
+# base_dir -> (what one stat per record file and store showed, when the
+# transcripts were last counted). Counting lists every conversation folder
+# (7,800 in Dec 2026) and was done once per changed transcript.
+_index_checked: dict[str, tuple[list, float]] = {}
+INDEX_RECHECK_SECONDS = 60.0
+# transcript path -> (when, digest) of its first prompt, None when it opens
+# with something else. A transcript's first line never changes.
+_first_prompt_cache: dict[str, tuple[float, str] | None] = {}
 TRANSCRIPT_TAIL = os.path.join(".system_generated", "logs", "transcript_full.jsonl")
 
 
+def _prompt_digest(text: str) -> str:
+    return hashlib.sha1(" ".join(text.split()).encode("utf-8", "replace")).hexdigest()
+
+
 def _first_prompts(store: str) -> dict[str, list[tuple[float, str]]]:
-    """{first prompt, whitespace-normalized: [(when, conversation id)]}."""
+    """{digest of the first prompt: [(when, conversation id)]}."""
     found: dict[str, list[tuple[float, str]]] = {}
     for path in glob.glob(os.path.join(store, "brain", "*", TRANSCRIPT_TAIL)):
-        try:
-            with open(path, encoding="utf-8", errors="replace") as handle:
-                step = json.loads(handle.readline(4_000_000))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(step, dict) or step.get("type") != "USER_INPUT":
-            continue
-        when = parse_timestamp(str(step.get("created_at") or ""))
-        if when:
-            text = " ".join(user_request(str(step.get("content") or "")).split())
+        if path not in _first_prompt_cache:
+            try:
+                with open(path, encoding="utf-8", errors="replace") as handle:
+                    step = json.loads(handle.readline(4_000_000))
+            except (OSError, ValueError):
+                continue  # gone, or its first line is still being written
+            opening = None
+            if isinstance(step, dict) and step.get("type") == "USER_INPUT":
+                when = parse_timestamp(str(step.get("created_at") or ""))
+                if when:
+                    opening = (when.timestamp(), _prompt_digest(user_request(str(step.get("content") or ""))))
+            _first_prompt_cache[path] = opening
+        opening = _first_prompt_cache[path]
+        if opening:
             ident = os.path.basename(path[: -len(TRANSCRIPT_TAIL) - 1])
-            found.setdefault(text, []).append((when.timestamp(), ident))
+            found.setdefault(opening[1], []).append((opening[0], ident))
     return found
 
 
@@ -102,7 +124,7 @@ def _match_first_prompt(prompts: dict[str, list[tuple[float, str]]], entry: dict
         when = float(entry.get("timestamp")) / 1000
     except (TypeError, ValueError):
         return ""
-    near = [(abs(at - when), ident) for at, ident in prompts.get(" ".join(str(entry.get("display") or "").split()), [])
+    near = [(abs(at - when), ident) for at, ident in prompts.get(_prompt_digest(str(entry.get("display") or "")), [])
             if abs(at - when) <= 120]
     return min(near)[1] if near else ""
 
@@ -112,6 +134,7 @@ def conversation_index(base_dir: str) -> dict:
     titles: {id: title}, typed: {ids a person used}, logged: any record found}."""
     stores = sorted(glob.glob(os.path.join(base_dir, "antigravity*")))
     signature = []
+    folders = []
     for store in stores:
         for path in (os.path.join(store, "history.jsonl"),
                      os.path.join(store, "cache", "conversation_metadata.json")):
@@ -120,8 +143,19 @@ def conversation_index(base_dir: str) -> dict:
             except OSError:
                 continue
             signature.append((path, stat.st_mtime_ns, stat.st_size))
-        signature.append((store, len(glob.glob(os.path.join(store, "brain", "*", TRANSCRIPT_TAIL)))))
+        try:
+            folders.append((store, os.stat(os.path.join(store, "brain")).st_mtime_ns))
+        except OSError:
+            continue
     cached = _index_cache.get(base_dir)
+    checked = _index_checked.get(base_dir)
+    quick = signature + folders
+    if cached and checked and checked[0] == quick and time.monotonic() - checked[1] < INDEX_RECHECK_SECONDS:
+        return cached[1]
+    # A folder appears moments before its transcript, so the count still
+    # decides; it is only taken again when something moved or a minute passed.
+    signature += [(store, len(glob.glob(os.path.join(store, "brain", "*", TRANSCRIPT_TAIL)))) for store in stores]
+    _index_checked[base_dir] = (quick, time.monotonic())
     if cached and cached[0] == signature:
         return cached[1]
     index: dict = {"workspaces": {}, "titles": {}, "typed": set(), "by_timestamp": {},
@@ -195,9 +229,9 @@ def _walk_args(value, out_paths: list[str], out_dirs: list[str], key: str = "") 
             _walk_args(v, out_paths, out_dirs, key)
     elif isinstance(value, str) and value.startswith("/") and "\n" not in value and len(value) < 400:
         if key.lower() in ("cwd", "workdir", "working_directory", "workingdirectory"):
-            out_dirs.append(value)
+            out_dirs.append(sys.intern(value))
         elif _PATH_ARG_RE.search(key):
-            out_paths.append(value)
+            out_paths.append(sys.intern(value))
 
 
 def conversation_files(base_dir: str) -> dict[str, list[str]]:
@@ -241,6 +275,82 @@ def as_batch(session: NormalizedTrajectory) -> NormalizedTrajectory:
     if session.metadata.get("origin") == "automated":
         return session
     return replace(session, metadata={**session.metadata, "origin": "automated", "origin_detail": "batch"})
+
+
+# Live transcripts reach 100 MB and dozens grow at once, so discovery keeps its
+# fold over each one's lines with the offset of the last complete line, and on
+# growth reads only what was appended (as sources/claude.py does). A new inode,
+# or a file shorter than the offset, was rewritten: start over.
+
+
+@dataclass
+class _TranscriptScan:
+    inode: int = 0
+    offset: int = 0
+    first_ts: Any = None
+    last_ts: Any = None
+    turns: list = field(default_factory=list)
+    paths: list = field(default_factory=list)
+    command_dirs: list = field(default_factory=list)
+    human_turns: int = 0
+    model: str = ""
+
+
+_SCANS: dict[str, _TranscriptScan] = {}
+_SCANS_MAX = 6000
+_SCAN_LOCK = threading.Lock()  # two lookups can discover at once
+
+
+def _fold_step(scan: _TranscriptScan, line: str) -> None:
+    try:
+        step = json.loads(line)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(step, dict):
+        return
+    ts = parse_timestamp(str(step.get("created_at") or ""))
+    ts_text = ts.isoformat() if ts else None
+    if ts:
+        scan.first_ts = scan.first_ts or ts
+        scan.last_ts = ts
+    for call in step.get("tool_calls") or []:
+        if isinstance(call, dict):
+            _walk_args(call.get("args"), scan.paths, scan.command_dirs)
+    kind, origin = str(step.get("type") or ""), str(step.get("source") or "")
+    content = str(step.get("content") or "")
+    if kind == "USER_INPUT":
+        found = _MODEL_RE.search(content)
+        scan.model = (found.group(1) or found.group(2)).strip() if found else scan.model
+        text = user_request(content)
+        if text:
+            if origin == "USER_EXPLICIT" and is_real_user_text(text):
+                scan.human_turns += 1
+            append_turn(scan.turns, "user", text, ts_text)
+    elif kind == "PLANNER_RESPONSE" and content.strip():
+        append_turn(scan.turns, "assistant", content.strip(), ts_text)
+
+
+def _scan_transcript(path: str) -> _TranscriptScan:
+    """A copy of the transcript's fold up to its last complete line. Raises
+    OSError if the file is gone."""
+    with _SCAN_LOCK:
+        try:
+            info = os.stat(path)
+            scan = _SCANS.get(path)
+            if scan is None or scan.inode != info.st_ino or info.st_size < scan.offset:
+                scan = _TranscriptScan(inode=int(info.st_ino))
+            for line, end in iter_complete_jsonl_lines(path, scan.offset):
+                if line is not None:
+                    _fold_step(scan, line)
+                scan.offset = end
+        except OSError:
+            _SCANS.pop(path, None)
+            raise
+        if path not in _SCANS and len(_SCANS) >= _SCANS_MAX:
+            for stale in list(_SCANS)[: _SCANS_MAX // 10]:
+                _SCANS.pop(stale, None)
+        _SCANS[path] = scan
+        return replace(scan, turns=list(scan.turns), paths=list(scan.paths), command_dirs=list(scan.command_dirs))
 
 
 class AntigravitySourceAdapter(TrajectorySourceAdapter):
@@ -333,35 +443,10 @@ class AntigravitySourceAdapter(TrajectorySourceAdapter):
         human_turns = 0
         model = ""
         if transcript:
-            for line in iter_bounded_jsonl_lines(transcript):
-                if line is None:
-                    continue
-                try:
-                    step = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(step, dict):
-                    continue
-                ts = parse_timestamp(str(step.get("created_at") or ""))
-                ts_text = ts.isoformat() if ts else None
-                if ts:
-                    first_ts = first_ts or ts
-                    last_ts = ts
-                for call in step.get("tool_calls") or []:
-                    if isinstance(call, dict):
-                        _walk_args(call.get("args"), paths, command_dirs)
-                kind, origin = str(step.get("type") or ""), str(step.get("source") or "")
-                content = str(step.get("content") or "")
-                if kind == "USER_INPUT":
-                    found = _MODEL_RE.search(content)
-                    model = (found.group(1) or found.group(2)).strip() if found else model
-                    text = user_request(content)
-                    if text:
-                        if origin == "USER_EXPLICIT" and is_real_user_text(text):
-                            human_turns += 1
-                        append_turn(turns, "user", text, ts_text)
-                elif kind == "PLANNER_RESPONSE" and content.strip():
-                    append_turn(turns, "assistant", content.strip(), ts_text)
+            scan = _scan_transcript(transcript)
+            turns, paths, command_dirs = scan.turns, scan.paths, scan.command_dirs
+            first_ts, last_ts = scan.first_ts, scan.last_ts
+            human_turns, model = scan.human_turns, scan.model
         else:
             # Editor-only conversation: its plan and walkthrough, oldest first.
             folder = max(folders, key=os.path.getmtime)
@@ -455,17 +540,10 @@ def transcript_workdir(path: str, base_dir: str) -> str:
     recorded = conversation_index(base_dir)["workspaces"].get(ident)
     if recorded:
         return recorded
-    paths: list[str] = []
-    command_dirs: list[str] = []
-    for line in iter_bounded_jsonl_lines(path):
-        try:
-            step = json.loads(line) if line else None
-        except json.JSONDecodeError:
-            continue
-        for call in (step.get("tool_calls") or []) if isinstance(step, dict) else []:
-            if isinstance(call, dict):
-                _walk_args(call.get("args"), paths, command_dirs)
-    return infer_cwd(paths, command_dirs)
+    # The clipped copy beside a full transcript is the same conversation.
+    full = os.path.join(os.path.dirname(path), "transcript_full.jsonl")
+    scan = _scan_transcript(full if os.path.isfile(full) else path)
+    return infer_cwd(scan.paths, scan.command_dirs)
 
 
 def tool_summary(call: dict) -> str:
@@ -492,8 +570,13 @@ def read_events(file_path: str) -> list[tuple[str, str, str]]:
     An editor-only conversation has just its artifacts."""
     if os.path.isdir(file_path):
         return read_turns(file_path)
-    events: list[tuple[str, str, str]] = []
-    for line in iter_bounded_jsonl_lines(file_path):
+    return list(iter_events(iter_bounded_jsonl_lines(file_path)))
+
+
+def iter_events(lines: Iterable[str | None]) -> Iterator[tuple[str, str, str]]:
+    """The events of these transcript lines. Each line stands alone, so the
+    index can start from where it last stopped."""
+    for line in lines:
         try:
             step = json.loads(line) if line else None
         except json.JSONDecodeError:
@@ -505,19 +588,18 @@ def read_events(file_path: str) -> list[tuple[str, str, str]]:
         if kind == "USER_INPUT":
             text = user_request(content)
             if text:
-                events.append(("user", text, stamp))
+                yield "user", text, stamp
             continue
         if kind == "PLANNER_RESPONSE":
             if content.strip():
-                events.append(("assistant", content.strip(), stamp))
+                yield "assistant", content.strip(), stamp
             calls = [tool_summary(c) for c in step.get("tool_calls") or [] if isinstance(c, dict)]
             if calls:
-                events.append(("actions", "\n".join(calls), stamp))
+                yield "actions", "\n".join(calls), stamp
             continue
         output = step_output(content)
         if output:
-            events.append(("tool_result", output[:1200], stamp))
-    return events
+            yield "tool_result", output[:1200], stamp
 
 
 def read_turns(file_path: str) -> list[tuple[str, str, str]]:

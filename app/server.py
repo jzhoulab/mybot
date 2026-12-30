@@ -2673,6 +2673,8 @@ class AppState:
         it: a rebuild took 80s inside a user's search. They start the refresh
         in the background and search the index as it stands; the background
         loop and startup pass blocking=True."""
+        if blocking:
+            return self._refresh_index_if_stale()
         freshness = self.trajectory_chunk_index.freshness()
         if not self.config.trajectory_index_autobuild or not freshness.get("stale"):
             return {"rebuilt": False, "freshness": freshness}
@@ -2685,13 +2687,17 @@ class AppState:
                 "freshness": freshness,
                 "min_interval_seconds": min_interval,
             }
-        if not blocking:
-            if not self.trajectory_index_maintenance_lock.locked():
-                threading.Thread(
-                    target=self._refresh_index_quietly, name="index-refresh", daemon=True
-                ).start()
-            return {"rebuilt": False, "deferred": True, "background": True, "freshness": freshness}
+        if not self.trajectory_index_maintenance_lock.locked():
+            threading.Thread(
+                target=self._refresh_index_quietly, name="index-refresh", daemon=True
+            ).start()
+        return {"rebuilt": False, "deferred": True, "background": True, "freshness": freshness}
 
+    def _refresh_index_if_stale(self) -> dict[str, Any]:
+        """Check and refresh under the lock: one freshness scan, not two."""
+        if not self.config.trajectory_index_autobuild:
+            return {"rebuilt": False}
+        min_interval = max(0, self.config.trajectory_index_autobuild_min_interval_seconds)
         with self.trajectory_index_maintenance_lock:
             freshness = self.trajectory_chunk_index.freshness()
             if not freshness.get("stale"):
@@ -2798,7 +2804,8 @@ class AppState:
                 # Progressively fill embeddings so semantic search stays live
                 # without a blocking full rebuild. Bounded per cycle.
                 try:
-                    stats = self.trajectory_chunk_index.stats()
+                    # The refresh just counted these; count again only without one.
+                    stats = (refresh.get("trajectory_index") or {}).get("stats") or self.trajectory_chunk_index.stats()
                     if int(stats.get("missing_embeddings") or 0) > 0:
                         embedded = self.backfill_trajectory_chunk_vectors(limit=512)
                         if embedded.get("updated_chunks"):
