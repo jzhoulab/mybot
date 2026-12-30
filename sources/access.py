@@ -707,7 +707,9 @@ def account_patterns(account: TrajectoryAccessAccount) -> list[str]:
     if account.source_name == "claude":
         return [os.path.join(account.expanded_base_dir, "*", "*.jsonl")]
     if account.source_name == "antigravity":
-        return [os.path.join(account.expanded_base_dir, "antigravity*", "brain", "*", ".system_generated", "logs", "transcript*.jsonl")]
+        # Both names spelled out: a wildcard lists every conversation's folder.
+        logs = os.path.join(account.expanded_base_dir, "antigravity*", "brain", "*", ".system_generated", "logs")
+        return [os.path.join(logs, name) for name in ("transcript.jsonl", "transcript_full.jsonl")]
     return []
 
 

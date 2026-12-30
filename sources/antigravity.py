@@ -297,7 +297,8 @@ class _TranscriptScan:
 
 
 _SCANS: dict[str, _TranscriptScan] = {}
-_SCANS_MAX = 6000
+_SCANS_MAX = 100_000  # above the number of transcripts, as in common.py
+_SCAN_KEEP_SECONDS = 86400.0
 _SCAN_LOCK = threading.Lock()  # two lookups can discover at once
 
 
@@ -387,7 +388,7 @@ class AntigravitySourceAdapter(TrajectorySourceAdapter):
         regular = batch_kept = 0
         groups: dict[tuple[str, str], list[int]] = {}
         batches: set[tuple[str, str]] = set()
-        for _, ident, folders, transcript in by_recency:
+        for modified, ident, folders, transcript in by_recency:
             if max_files > 0 and regular >= max_files:
                 break
             key_path = transcript or folders[0]
@@ -408,9 +409,13 @@ class AntigravitySourceAdapter(TrajectorySourceAdapter):
                 if session is None:
                     if signature:
                         discovery_cache_put(key_path, signature, SKIPPED)
+                        _SCANS.pop(key_path, None)
                     continue
                 if signature:
                     discovery_cache_put(key_path, signature, session)
+            if time.time() - modified > _SCAN_KEEP_SECONDS:
+                # Not growing any more: the discovery cache answers for it.
+                _SCANS.pop(key_path, None)
             key = batch_key(session)
             if key is not None:
                 members = groups.setdefault(key, [])

@@ -61,6 +61,26 @@ class ResumeTest(unittest.TestCase):
         self.path.write_text(step(1, "USER_INPUT", "<USER_REQUEST>start over</USER_REQUEST>", source="USER_EXPLICIT"))
         self.assertEqual(self.turns()[0], ["start over"])
 
+    def test_a_pass_over_many_old_conversations_reads_none_of_them_again(self):
+        brain = self.home / "antigravity-cli" / "brain"
+        for i in range(60):
+            path = brain / f"9b2c4c1e-2222-4a2b-9c3d-{i:012d}" / ".system_generated" / "logs" / "transcript_full.jsonl"
+            path.parent.mkdir(parents=True)
+            path.write_text(step(1, "USER_INPUT", f"<USER_REQUEST>task {i}</USER_REQUEST>", source="USER_EXPLICIT"))
+            os.utime(path, (1_700_000_000, 1_700_000_000))
+        adapter = AntigravitySourceAdapter(base_dir=str(self.home))
+        first = adapter.discover_sessions()
+        self.assertFalse([p for p in antigravity._SCANS if "2222" in p])  # finished: not held twice
+        with mock.patch.object(antigravity, "_fold_step", wraps=antigravity._fold_step) as fold:
+            self.assertEqual(len(adapter.discover_sessions()), len(first))
+        self.assertEqual(fold.call_count, 0)
+
+    def test_the_caches_hold_more_than_a_pass_walks(self):
+        # 7,800 conversations on one Mac in December 2026, growing daily; a
+        # cache smaller than the pass hits nothing at all.
+        from sources import common
+        self.assertGreaterEqual(min(antigravity._SCANS_MAX, common._DISCOVERY_CACHE_MAX), 50_000)
+
     def test_folders_are_listed_once_a_minute_unless_something_moves(self):
         base = str(self.home)
         conversation_index(base)

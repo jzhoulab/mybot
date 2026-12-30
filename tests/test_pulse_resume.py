@@ -25,9 +25,9 @@ class PulseResumeTest(unittest.TestCase):
         codex.write_text(json.dumps({"type": "session_meta", "payload": {"cwd": str(self.work)}}) + "\n")
         self.db = root / "index.sqlite3"
         with sqlite3.connect(self.db) as conn:
-            conn.execute("CREATE TABLE trajectory_chunks (source_name, session_id, file_path, cwd, updated_at)")
-            conn.execute("INSERT INTO trajectory_chunks VALUES ('claude', '2099f0a8-e207-4aff-bfb8-f3d77701c825', ?, '/elsewhere', '1')", (str(claude),))
-            conn.execute("INSERT INTO trajectory_chunks VALUES ('codex', '01a0751d-d5f7-7dc2-b17b-d1480f5eea11', ?, '', '1')", (str(codex),))
+            conn.execute("CREATE TABLE trajectory_chunks (source_ref, source_name, session_id, file_path, cwd, updated_at)")
+            conn.execute("INSERT INTO trajectory_chunks VALUES ('claude:2099f0a8-e207-4aff-bfb8-f3d77701c825', 'claude', '2099f0a8-e207-4aff-bfb8-f3d77701c825', ?, '/elsewhere', '1')", (str(claude),))
+            conn.execute("INSERT INTO trajectory_chunks VALUES ('codex:01a0751d-d5f7-7dc2-b17b-d1480f5eea11', 'codex', '01a0751d-d5f7-7dc2-b17b-d1480f5eea11', ?, '', '1')", (str(codex),))
 
     def tearDown(self) -> None:
         self.tmp.cleanup()

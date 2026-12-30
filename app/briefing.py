@@ -1344,11 +1344,13 @@ def source_session(db_path: str | Path, source_ref: str) -> dict[str, Any] | Non
         return None
     try:
         with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30) as conn:
-            # A range, not LIKE: it uses the index on this big table.
+            # A range on source_ref ("<source>:<session id>"), which leads the
+            # covering index; by session_id it walks the whole index, for every
+            # pulse item, every five minutes.
             row = conn.execute(
-                "SELECT session_id, file_path, cwd FROM trajectory_chunks WHERE source_name = ? "
-                "AND session_id >= ? AND session_id < ? ORDER BY updated_at DESC LIMIT 1",
-                (source, ident, ident + "g"),
+                "SELECT session_id, file_path, cwd FROM trajectory_chunks "
+                "WHERE source_ref >= ? AND source_ref < ? ORDER BY updated_at DESC LIMIT 1",
+                (f"{source}:{ident}", f"{source}:{ident}g"),
             ).fetchone()
     except sqlite3.Error:
         return None

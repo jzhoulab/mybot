@@ -220,7 +220,10 @@ def append_turn(turns: list[NormalizedTurn], role: str, text: str, timestamp: st
 # a policy change must bypass the cache: callers pass a policy_key that folds
 # into the signature.
 _DISCOVERY_CACHE: dict[str, tuple[tuple[int, int, str], Any]] = {}
-_DISCOVERY_CACHE_MAX = 6000
+# Must exceed the number of transcripts: every pass walks all of them in the
+# same order, so a smaller cache evicts each entry just before it is needed and
+# hits nothing (7,800 Antigravity transcripts against 6,000: 25 CPU-s a pass).
+_DISCOVERY_CACHE_MAX = 100_000
 
 
 class DiscoverySkip:
