@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
-import subprocess
+import struct
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -121,30 +123,39 @@ def calling_agent() -> str:
     or "". Its environment can't tell: a room started from another agent's
     shell inherits that agent's variables, stale conversation id included."""
     names = {"claude": "claude", "codex": "codex", "agy": "antigravity"}
-    try:
-        listing = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=5).stdout
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    table = {}
-    for line in listing.splitlines():
-        fields = line.split(None, 2)
-        if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
-            table[int(fields[0])] = (int(fields[1]), os.path.basename(fields[2].strip()))
     pid = os.getppid()
     for _ in range(40):
-        if pid not in table:
-            return ""
-        pid, name = table[pid]
+        if pid <= 1:
+            break
+        pid, name = parent_and_name(pid)
         if name in names:
             return names[name]
     return ""
 
 
+def parent_and_name(pid: int) -> tuple[int, str]:
+    """(parent pid, program name), asked of the system directly: `ps` takes
+    many seconds on an overloaded machine. (0, "") when it can't be read."""
+    try:
+        if sys.platform == "darwin":
+            info = ctypes.create_string_buffer(136)  # struct proc_bsdinfo
+            libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+            if libproc.proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, 136) != 136:
+                return 0, ""
+            name = info.raw[48:64].split(b"\0")[0].decode("utf-8", "replace")
+            return struct.unpack_from("I", info.raw, 16)[0], name
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
+            head, _, tail = handle.read().rpartition(")")
+        return int(tail.split()[1]), head.partition("(")[2]
+    except (OSError, ValueError, AttributeError, IndexError):
+        return 0, ""
+
+
 def reporter_identity() -> dict[str, str]:
     """Who is reporting, so the maintainer can read the conversation."""
-    if calling_agent() == "antigravity":
-        ident = hop_antigravity_conversation()
-        agent, conversation = "antigravity", f"antigravity:{ident}" if ident else ""
+    room_conversation = hop_antigravity_conversation()
+    if room_conversation and calling_agent() == "antigravity":
+        agent, conversation = "antigravity", f"antigravity:{room_conversation}"
     elif os.environ.get("CLAUDE_CODE_SESSION_ID"):
         agent, conversation = "claude", f"claude:{os.environ['CLAUDE_CODE_SESSION_ID']}"
     elif os.environ.get("CODEX_THREAD_ID"):

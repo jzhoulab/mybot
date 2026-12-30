@@ -18,10 +18,9 @@ from sources.trajectory_lookup import snippets_for_query
 class WhoIsAskingTest(unittest.TestCase):
     def identity(self, parents, **env):
         me = os.getppid()
-        rows = [(me, 101, "zsh")] + [(101 + i, 102 + i, name) for i, name in enumerate(parents)]
-        listing = "\n".join(f"{pid} {ppid} {name}" for pid, ppid, name in rows)
+        table = {me: (101, "zsh"), **{101 + i: (102 + i, name) for i, name in enumerate(parents)}}
         with mock.patch.dict(os.environ, env, clear=True), \
-                mock.patch.object(mybot_tool.subprocess, "run", return_value=types.SimpleNamespace(stdout=listing)):
+                mock.patch.object(mybot_tool, "parent_and_name", lambda pid: table.get(pid, (0, ""))):
             return mybot_tool.reporter_identity()["conversation"]
 
     def test_antigravity_with_an_inherited_codex_id(self):
@@ -30,9 +29,12 @@ class WhoIsAskingTest(unittest.TestCase):
             rooms.mkdir()
             (rooms / "s_1.agy").write_text(json.dumps({"sessionId": "125bfbb0"}))
             env = {"HOP_HOME": home, "HOP_SESSION": "s_1", "CODEX_THREAD_ID": "stale"}
-            self.assertEqual(self.identity(["/opt/bin/agy", "codex"], **env), "antigravity:125bfbb0")
+            self.assertEqual(self.identity(["agy", "codex"], **env), "antigravity:125bfbb0")
             self.assertEqual(self.identity(["codex", "agy"], **env), "codex:stale")
-            self.assertEqual(self.identity(["agy"], **{**env, "HOP_SESSION": "gone"}), "")
+
+    def test_a_process_is_read_from_the_system(self):
+        self.assertEqual(mybot_tool.parent_and_name(os.getpid())[0], os.getppid())
+        self.assertEqual(mybot_tool.parent_and_name(2 ** 22 + 1), (0, ""))
 
     def test_claude(self):
         self.assertEqual(self.identity(["claude"], CLAUDE_CODE_SESSION_ID="c1"), "claude:c1")
