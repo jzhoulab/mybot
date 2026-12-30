@@ -55,6 +55,20 @@ class ReplySizeTest(unittest.TestCase):
         self.assertIn("text_preview", compact_trajectory_match({**match, "snippets": []}))
 
 
+class DefaultDepthTest(unittest.TestCase):
+    def depth(self, *flags, **env):
+        argv = ["mybot", "--actor-id", "owner", "trajectory-search", "-q", "x", *flags]
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.argv", argv), \
+                mock.patch.object(mybot_tool, "call_and_print") as call:
+            mybot_tool.main()
+        return call.call_args.args[2]["depth"]
+
+    def test_agents_get_the_fast_lookup_and_mybots_answers_the_deep_one(self):
+        self.assertEqual(self.depth(), "fast")
+        self.assertEqual(self.depth("--depth", "deep"), "deep")
+        self.assertEqual(self.depth(MYBOT_TOOL_TOKEN="grant"), "deep")
+
+
 class RequestRefreshTest(unittest.TestCase):
     def test_a_burst_of_searches_starts_one_background_check(self):
         state = types.SimpleNamespace(config=types.SimpleNamespace(trajectory_index_autobuild=True),

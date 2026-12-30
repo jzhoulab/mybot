@@ -22,7 +22,7 @@ All commands go through the `mybot` CLI (owner identity + server URL are preset)
 ## Search
 
 ```
-mybot trajectory-search -q "<query>" [--limit N] [--after YYYY-MM-DD] [--before YYYY-MM-DD] [--source codex|claude|antigravity]
+mybot trajectory-search -q "<query>" [--limit N] [--after YYYY-MM-DD] [--before YYYY-MM-DD] [--source codex|claude|antigravity] [--depth fast|refine|deep]
 ```
 Hybrid lexical + semantic search over sessions. Each hit reports `source_ref`,
 `title`, `cwd`, `updated_at`, a `snippet`, and in `metadata`: `event_start`,
@@ -31,6 +31,9 @@ Hybrid lexical + semantic search over sessions. Each hit reports `source_ref`,
 filters also work inside the query (`source:claude after:2026-11-25`).
 Your own conversation is left out (it holds your query word for word);
 `excluded_own_session` says when it matched, and `--include-self` keeps it.
+The default is one fast lookup. If it misses, reword the query or add
+`--depth deep`, which follows up on the hits and has a model plan more queries
+(several times slower).
 Name the distinctive things you are after (model, file, sample, gene names): a
 word few sessions use counts for more than the common words around it.
 

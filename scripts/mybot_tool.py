@@ -502,7 +502,9 @@ def main() -> int:
     trajectory_search.add_argument("-q", "--query", required=True)
     trajectory_search.add_argument("--limit", type=int, default=5)
     trajectory_search.add_argument("--trace", action="store_true")
-    trajectory_search.add_argument("--depth", choices=("fast", "refine", "deep"), default="deep",
+    trajectory_search.add_argument("--depth", choices=("fast", "refine", "deep"),
+                                   # mybot's own answers (which carry a grant) start from vaguer questions.
+                                   default="deep" if os.environ.get("MYBOT_TOOL_TOKEN") else "fast",
                                    help="fast: one lookup; refine: also follow up on its hits; "
                                         "deep: also have a model plan more queries when results are weak")
     trajectory_search.add_argument("--after", default="", help="Only sessions updated on/after this ISO date (YYYY-MM-DD)")
