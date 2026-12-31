@@ -198,8 +198,11 @@ RARE_TOKEN_BONUS = 60.0
 
 def rare_query_tokens(conn: sqlite3.Connection, tokens: list[str]) -> set[str]:
     """The query's words that occur in few chunks (but at least one). Counted
-    with a capped FTS lookup, so a common word costs no more than a rare one."""
+    with a capped FTS lookup, so a common word costs no more than a rare one.
+    A rare form of a common word ("dimers" when most texts say "dimer") is not
+    rare: sessions using the other form are as much about it."""
     rare: set[str] = set()
+    common: set[str] = set()
     for token in dict.fromkeys(tokens):
         if len(token) < 4 or not token.isalnum():
             continue
@@ -213,7 +216,12 @@ def rare_query_tokens(conn: sqlite3.Connection, tokens: list[str]) -> set[str]:
             continue
         if 0 < count <= RARE_TOKEN_MAX_CHUNKS:
             rare.add(token)
-    return rare
+        elif count:
+            common.add(token)
+    # query_tokens() puts these shorter forms next to the word itself.
+    return {token for token in rare
+            if not ((token.endswith("s") and token[:-1] in common)
+                    or (token.endswith("ing") and common & {token[:-3], token[:-3] + "e"}))}
 
 
 def rare_match_is_strong_enough(tokens: list[str], matched: set[str], rare: set[str]) -> bool:

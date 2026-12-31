@@ -3132,9 +3132,13 @@ class AppState:
         source_filter: str = "",
         intent_query: str = "",
         chunk_ids_out: set[int] | None = None,
+        enough: int = 0,
     ) -> list[dict[str, Any]]:
         """`chunk_ids_out` collects the id of every chunk the index lookups
-        found, not just each session's best one."""
+        found, not just each session's best one. With `enough`, the summary
+        store is read only when the index found fewer sessions than that: it
+        costs more than the index lookup and its scores never reach the top
+        of a full list."""
         channel_limit = max(limit * 2, self.config.trajectory_search_limit, 8)
         after_key, before_key = date_filter_keys(after, before)
         source_filter = (source_filter or "").strip().lower()
@@ -3184,6 +3188,8 @@ class AppState:
                     match["_local_lookup"] = float(match.get("score") or 0.0) >= LOCAL_LOOKUP_PRIORITY_THRESHOLD
                     merge_trajectory_source(by_ref, match, query=query, channel=f"index:{mode}")
 
+        if enough and len(by_ref) >= enough:
+            include_semantic = include_lexical = False
         if include_semantic:
             channel_started = time.monotonic()
             semantic_matches = self.memory_store.search(
@@ -3488,6 +3494,7 @@ class AppState:
             after=after,
             before=before,
             source_filter=source_filter,
+            enough=limit,
         )
         for match in initial:
             merge_trajectory_source(combined_by_ref, match, query=query, channel="initial")
@@ -3554,7 +3561,9 @@ class AppState:
 
         needs_iteration = self.trajectory_search_needs_iteration(query, initial)
         use_local_fallback = likely_trajectory_question(query) and (not status_query or not initial)
-        if needs_iteration and use_local_fallback:
+        # The index holds the same transcripts, so parsing files again (10 s
+        # when not cached) is for when it found too little.
+        if needs_iteration and use_local_fallback and len(combined_by_ref) < limit:
             local_matches = self.collect_trajectory_candidates(
                 query=query,
                 actor_id=actor_id,

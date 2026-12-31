@@ -87,6 +87,30 @@ class FollowupRankingTest(unittest.TestCase):
         scores = {hit["source_ref"]: float(hit.get("match_score") or hit.get("score") or 0) for hit in hits}
         self.assertLess(scores.get("claude:wiki", 0.0), scores["claude:work"])
 
+    def test_slow_lookups_run_only_when_the_index_finds_too_little(self) -> None:
+        for name in ("a", "b"):
+            add_chunk(self.index, f"claude:{name}", 0, "Notes",
+                      chunk(f"claude:{name}", "Notes", "USER: the prior prectx motif list"))
+        old = {"source_type": "trajectory", "source_ref": "claude:old", "title": "Old", "match_score": 9.0}
+        for limit, slow in ((2, False), (5, True)):
+            calls: list[str] = []
+
+            def lookup(name, hits):
+                return lambda **kw: calls.append(name) or [dict(hit) for hit in hits]
+
+            state = self.state()
+            state.memory_store = SimpleNamespace(search=lookup("semantic", []),
+                                                 lexical_trajectory_search=lookup("lexical", [old]))
+            state.trajectory_lookup = SimpleNamespace(search=lookup("files", []))
+            with patch.object(type(state), "trajectory_search_needs_iteration", return_value=True):
+                hits = state.trajectory_agentic_search(
+                    query="prior prectx motif", actor_id="owner", memory_scope="private", target_user_id=None,
+                    limit=limit, depth="fast",
+                )
+            refs = {hit["source_ref"] for hit in hits}
+            self.assertEqual(calls, ["semantic", "lexical", "files"] if slow else [])
+            self.assertEqual(refs, {"claude:a", "claude:b"} | ({"claude:old"} if slow else set()))
+
     def test_only_the_given_chunks_are_scored(self) -> None:
         add_chunk(self.index, "claude:a", 0, "Notes", "USER: prectx motif bank, prectx motif bank, prectx motif")
         add_chunk(self.index, "claude:b", 0, "Notes", "USER: the prectx motif list")

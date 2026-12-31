@@ -15,6 +15,16 @@ from tests.test_word_pieces import add_chunk
 
 
 class RareWordTest(unittest.TestCase):
+    def test_a_rare_form_of_a_common_word_is_not_rare(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(trajectory_index, "RARE_TOKEN_MAX_CHUNKS", 2):
+            index = TrajectoryChunkIndex(db_path=str(Path(tmp) / "i.sqlite3"), model_name="unused",
+                                         source_names=["claude"], max_files_per_tool=5)
+            for n in range(4):
+                add_chunk(index, f"claude:one{n}", 0, "Notes", "USER: a dimer scan with one gap")
+            add_chunk(index, "claude:many", 0, "Notes", "USER: the dimers and the zebras")
+            self.assertEqual(index.rare_word_sessions("dimers"), set())
+            self.assertEqual(index.rare_word_sessions("zebras"), {"claude:many"})
+
     def test_a_rare_name_finds_its_chunk_among_common_words(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             index = TrajectoryChunkIndex(db_path=str(Path(tmp) / "i.sqlite3"), model_name="unused",
