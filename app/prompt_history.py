@@ -325,16 +325,26 @@ class PromptHistoryStore:
 
         def run(match: str, cap: int) -> list[sqlite3.Row]:
             with self._connect() as conn:
+                # Rank first, then read the winners: in one step SQLite reads
+                # the text of every match (30,000 prompts for common words)
+                # to sort them. Filters need the prompt's own row, so they
+                # are checked inside.
+                match_rows = "prompt_history_fts"
+                if extra:
+                    match_rows += " JOIN prompt_history AS p ON p.id = prompt_history_fts.rowid"
                 try:
                     return conn.execute(
                         f"""
-                        SELECT p.id, p.source_name, p.session_id, p.ts, p.cwd, p.text,
-                               bm25(prompt_history_fts) AS rank
-                        FROM prompt_history_fts
-                        JOIN prompt_history AS p ON p.id = prompt_history_fts.rowid
-                        WHERE prompt_history_fts MATCH ?{extra}
-                        ORDER BY rank
-                        LIMIT ?
+                        SELECT p.id, p.source_name, p.session_id, p.ts, p.cwd, p.text, best.rank
+                        FROM (
+                            SELECT prompt_history_fts.rowid AS id, bm25(prompt_history_fts) AS rank
+                            FROM {match_rows}
+                            WHERE prompt_history_fts MATCH ?{extra}
+                            ORDER BY rank
+                            LIMIT ?
+                        ) AS best
+                        CROSS JOIN prompt_history AS p ON p.id = best.id
+                        ORDER BY best.rank
                         """,
                         (match, *params, cap),
                     ).fetchall()
