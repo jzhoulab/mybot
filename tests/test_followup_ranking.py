@@ -46,7 +46,8 @@ class FollowupRankingTest(unittest.TestCase):
                     trajectory_search_time_budget_seconds=60,
                 )
                 self.trajectory_chunk_index = index
-                self.memory_store = SimpleNamespace(search=lambda **kw: [], lexical_trajectory_search=lambda **kw: [])
+                self.memory_store = SimpleNamespace(search=lambda **kw: [], lexical_trajectory_search=lambda **kw: [],
+                                                    session_refs=set)
 
             def ensure_trajectory_chunk_index_current(self):
                 return {}
@@ -98,9 +99,15 @@ class FollowupRankingTest(unittest.TestCase):
             def lookup(name, hits):
                 return lambda **kw: calls.append(name) or [dict(hit) for hit in hits]
 
+            def lexical(**kw):
+                # "claude:a" is in the index, which has already matched its words.
+                self.assertEqual(kw["only_refs"], {"claude:old"})
+                return lookup("lexical", [old])()
+
             state = self.state()
             state.memory_store = SimpleNamespace(search=lookup("semantic", []),
-                                                 lexical_trajectory_search=lookup("lexical", [old]))
+                                                 lexical_trajectory_search=lexical,
+                                                 session_refs=lambda: {"claude:a", "claude:old"})
             state.trajectory_lookup = SimpleNamespace(search=lookup("files", []))
             with patch.object(type(state), "trajectory_search_needs_iteration", return_value=True):
                 hits = state.trajectory_agentic_search(

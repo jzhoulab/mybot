@@ -348,6 +348,9 @@ COMPACT_MATCH_METADATA_KEYS = (
 
 # A search asks for an index refresh at most this often.
 REQUEST_REFRESH_GAP_SECONDS = 60.0
+# The check competes with the search that asked for it (3.3 s instead of
+# 0.8 s), so it starts once that search has most likely answered.
+REQUEST_REFRESH_DELAY_SECONDS = 5.0
 
 
 def compact_trajectory_match(match: dict[str, Any]) -> dict[str, Any]:
@@ -2161,6 +2164,9 @@ class AppState:
             chunk_chars=config.trajectory_index_chunk_chars,
             overlap_chars=config.trajectory_index_overlap_chars,
         )
+        # Both use the same model; loaded twice it held ~90 MB for nothing.
+        if self.memory_store.embedder.model_name == self.trajectory_chunk_index.embedder.model_name:
+            self.memory_store.embedder = self.trajectory_chunk_index.embedder
         # Durable "what did I ask, when, where" layer: the CLIs' typed-prompt
         # logs outlive their transcripts, so this answers even when a session
         # file was cleaned up. Same DB as the chunk index so SQL reaches it.
@@ -2692,7 +2698,9 @@ class AppState:
         ):
             return {"rebuilt": False, "deferred": True}
         self._request_refresh_at = now
-        threading.Thread(target=self._refresh_index_quietly, name="index-refresh", daemon=True).start()
+        check = threading.Timer(REQUEST_REFRESH_DELAY_SECONDS, self._refresh_index_quietly)
+        check.name, check.daemon = "index-refresh", True
+        check.start()
         return {"rebuilt": False, "deferred": True, "background": True}
 
     def _refresh_index_if_stale(self) -> dict[str, Any]:
@@ -3214,6 +3222,9 @@ class AppState:
                 memory_scope=memory_scope,
                 target_user_id=target_user_id,
                 limit=channel_limit,
+                # The index already matched words in the sessions it holds.
+                only_refs=(stored := self.memory_store.session_refs())
+                - self.trajectory_chunk_index.indexed_refs(stored),
             )
             counts["lexical"] = len(lexical_matches)
             seconds["lexical"] = round(time.monotonic() - channel_started, 2)

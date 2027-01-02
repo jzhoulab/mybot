@@ -74,8 +74,10 @@ class RequestRefreshTest(unittest.TestCase):
         state = types.SimpleNamespace(config=types.SimpleNamespace(trajectory_index_autobuild=True),
                                       trajectory_index_maintenance_lock=threading.Lock(),
                                       _refresh_index_quietly=mock.Mock())
-        for _ in range(3):
-            self.assertFalse(AppState.ensure_trajectory_chunk_index_current(state)["rebuilt"])
+        with mock.patch("app.server.REQUEST_REFRESH_DELAY_SECONDS", 0.05):
+            for _ in range(3):
+                self.assertFalse(AppState.ensure_trajectory_chunk_index_current(state)["rebuilt"])
+            state._refresh_index_quietly.assert_not_called()  # the search goes first
         for thread in threading.enumerate():
             if thread.name == "index-refresh":
                 thread.join(5)

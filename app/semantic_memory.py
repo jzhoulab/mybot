@@ -617,6 +617,10 @@ class SemanticMemoryStore:
                 break
         return deduped
 
+    def session_refs(self) -> set[str]:
+        return {str(row["source_ref"]) for row in self._select_rows(
+            "SELECT source_ref FROM memory_items WHERE source_type = 'trajectory' AND record_kind = 'session'", ())}
+
     def lexical_trajectory_search(
         self,
         *,
@@ -625,40 +629,44 @@ class SemanticMemoryStore:
         memory_scope: str,
         target_user_id: str | None = None,
         limit: int = 8,
+        only_refs: set[str] | None = None,
     ) -> list[dict[str, Any]]:
+        """`only_refs` limits the search to those sessions."""
         if memory_scope not in VALID_MEMORY_SCOPES:
             raise ValueError("memory_scope must be 'private', 'shared', or 'target_user'")
         tokens = set(meaningful_query_tokens(normalize_text(query, 4000)))
         if not tokens:
             return []
 
+        only = "" if only_refs is None else " AND source_ref IN (SELECT value FROM json_each(?))"
+        only_args = () if only_refs is None else (json.dumps(sorted(only_refs)),)
         if memory_scope == "private":
             owner_id = normalize_text(actor_id, 128)
             rows = self._select_rows(
-                """
+                f"""
                 SELECT * FROM memory_items
-                WHERE scope = ? AND owner_actor_id = ? AND source_type = 'trajectory' AND record_kind = 'session'
+                WHERE scope = ? AND owner_actor_id = ? AND source_type = 'trajectory' AND record_kind = 'session'{only}
                 """,
-                ("private", owner_id),
+                ("private", owner_id, *only_args),
             )
         elif memory_scope == "shared":
             rows = self._select_rows(
-                """
+                f"""
                 SELECT * FROM memory_items
-                WHERE scope = ? AND source_type = 'trajectory' AND record_kind = 'session'
+                WHERE scope = ? AND source_type = 'trajectory' AND record_kind = 'session'{only}
                 """,
-                ("shared",),
+                ("shared", *only_args),
             )
         else:
             owner_id = normalize_text(target_user_id or "", 128)
             if not owner_id:
                 raise ValueError("target_user_id is required when memory_scope=target_user")
             rows = self._select_rows(
-                """
+                f"""
                 SELECT * FROM memory_items
-                WHERE scope = ? AND owner_actor_id = ? AND source_type = 'trajectory' AND record_kind = 'session'
+                WHERE scope = ? AND owner_actor_id = ? AND source_type = 'trajectory' AND record_kind = 'session'{only}
                 """,
-                ("private", owner_id),
+                ("private", owner_id, *only_args),
             )
 
         phrase = normalize_text(query, 240).lower()

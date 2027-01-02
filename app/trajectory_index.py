@@ -1609,6 +1609,15 @@ class TrajectoryChunkIndex:
         except sqlite3.OperationalError:
             return []
 
+    def indexed_refs(self, refs: Iterable[str]) -> set[str]:
+        """Which of these sessions the index holds."""
+        with self._connect() as conn:
+            return {str(row[0]) for row in conn.execute(
+                "SELECT value FROM json_each(?) WHERE EXISTS "
+                "(SELECT 1 FROM trajectory_chunks WHERE source_ref = value)",
+                (json.dumps(sorted(refs)),),
+            )}
+
     def rare_word_sessions(self, query: str) -> set[str]:
         """The sessions holding any of the query's rare words; empty when the
         query has none. Few by definition (each word is in few chunks)."""
