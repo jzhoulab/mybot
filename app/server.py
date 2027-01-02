@@ -2192,6 +2192,12 @@ class AppState:
         self.background_refresh_last_ok: str = ""
         self.background_refresh_paused_on_battery: bool = False
 
+    def warm_embedding_model(self) -> None:
+        try:
+            self.trajectory_chunk_index.embedder.encode(["warm up"], prefix="query")
+        except Exception as exc:  # searches fall back to words, and retry the load
+            log.warning("embedding model warm-up failed: %s", exc)
+
     def ensure_runtime_tool_wrapper(self) -> None:
         codex_cwd = Path(self.config.codex_cwd).expanduser().resolve()
         codex_cwd.mkdir(parents=True, exist_ok=True)
@@ -6627,6 +6633,8 @@ def main() -> None:
             time.sleep(3600)
 
     threading.Thread(target=sharing_review_loop, name="sharing-review-loop", daemon=True).start()
+    # Load the model now: left to the first search, that one took 20 s.
+    threading.Thread(target=state.warm_embedding_model, name="embedding-warmup", daemon=True).start()
     # Decode the embedding matrix off the request path: the first semantic
     # search otherwise pays tens of seconds out of the agent's retrieval budget.
     state.trajectory_chunk_index.warm_vector_cache_async()

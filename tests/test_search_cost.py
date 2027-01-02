@@ -83,6 +83,13 @@ class RequestRefreshTest(unittest.TestCase):
                 thread.join(5)
         state._refresh_index_quietly.assert_called_once()
 
+    def test_a_model_that_cannot_load_does_not_stop_startup(self):
+        embedder = mock.Mock()
+        embedder.encode.side_effect = RuntimeError("no model")
+        AppState.warm_embedding_model(types.SimpleNamespace(
+            trajectory_chunk_index=types.SimpleNamespace(embedder=embedder)))
+        embedder.encode.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
